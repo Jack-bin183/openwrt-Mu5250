@@ -1,0 +1,20 @@
+#!/bin/sh /etc/rc.common
+START=96
+# Windows may have already opened NCM before netifd brought up br-lan.
+# Advertise the ready LAN once, and only for a configured NCM USB peripheral.
+boot() {
+    g=/sys/kernel/config/usb_gadget/g1
+    case "$(readlink "$g/configs/c.1/f1")" in */ncm.0) ;; *) return 0;; esac
+    dev=$(cat "$g/UDC") || return 0
+    [ -n "$dev" ] || return 0
+    udc=/sys/class/udc/$dev
+    iface=$(cat "$g/configs/c.1/f1/ifname") || return 0
+    [ "$(cat "$udc/state")" = configured ] || return 0
+    [ "$(readlink -f /sys/class/net/"$iface"/master)" = "$(readlink -f /sys/class/net/br-lan)" ] || return 0
+    [ "$(cat /sys/class/net/"$iface"/brport/state)" = 3 ] || return 0
+    [ -w "$udc/soft_connect" ] || return 0
+    logger -t u60-ncm-ready 'LAN forwarding; reconnecting boot-attached NCM host'
+    echo disconnect > "$udc/soft_connect" || return 1
+    sleep 2
+    echo connect > "$udc/soft_connect"
+}

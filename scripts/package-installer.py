@@ -276,6 +276,7 @@ def main():
         "etc/rc.d/K14u60-voice": "../init.d/u60-voice",
         "etc/rc.d/S95u60-screen": "../init.d/u60-screen",
         "etc/rc.d/K12u60-screen": "../init.d/u60-screen",
+        "etc/rc.d/S96u60-ncm-ready": "../init.d/u60-ncm-ready",
         "etc/rc.d/S99ttyd": "../init.d/ttyd",
         "etc/rc.d/K50ttyd": "../init.d/ttyd",
         "usr/bin/u60-bootctl": "/data/openwrt-custom/bin/u60-bootctl",
