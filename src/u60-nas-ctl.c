@@ -255,7 +255,9 @@ static int qrtr_find_svc_port(int sock, uint32_t svc_id, uint32_t *out_node, uin
     if (sendto(sock, &pkt, sizeof(pkt), 0, (struct sockaddr *)&ctrl, sizeof(ctrl)) < 0) return -1;
 
     struct pollfd pfd = { .fd = sock, .events = POLLIN };
-    while (poll(&pfd, 1, 1200) > 0) {
+    gint64 end = g_get_monotonic_time() + 1200000;
+    gint64 remaining;
+    while ((remaining = end - g_get_monotonic_time()) > 0 && poll(&pfd, 1, (remaining + 999) / 1000) > 0) {
         struct qrtr_ctrl_pkt rsp;
         struct sockaddr_qrtr from;
         socklen_t flen = sizeof(from);
@@ -263,6 +265,7 @@ static int qrtr_find_svc_port(int sock, uint32_t svc_id, uint32_t *out_node, uin
         if (n < (ssize_t)sizeof(rsp)) continue;
         if (rsp.cmd == QRTR_TYPE_NEW_SERVER) {
             if (rsp.server.service == 0 && rsp.server.node == 0 && rsp.server.port == 0) break;
+            if (svc_id == QMI_SERVICE_UIM && (rsp.server.node != 3 || (rsp.server.instance >> 8) != 0)) continue;
             if (rsp.server.service == svc_id) {
                 *out_node = rsp.server.node;
                 *out_port = rsp.server.port;
@@ -342,6 +345,44 @@ static uint16_t qmi_resp_error(const uint8_t *rbuf, ssize_t n) {
         pos += 3 + l;
     }
     return 0xFFFD;
+}
+
+/* Read the three telemetry EFs on the selected GW session. qmicli's
+ * read-transparent action always selects primary on older OpenWrt builds. */
+static int read_uim_ef(const char *session, const char *name) {
+    uint16_t file;
+    if (!strcmp(name, "iccid")) file = 0x2fe2;
+    else if (!strcmp(name, "imsi")) file = 0x6f07;
+    else if (!strcmp(name, "spn")) file = 0x6f46;
+    else return 1;
+    if (strcmp(session, "external") && strcmp(session, "internal")) return 1;
+    uint8_t path_len = file == 0x2fe2 ? 2 : 4;
+    uint8_t req[22] = { 1, 2, 0, !strcmp(session, "internal") ? 2 : 0, 0,
+                         2, 3 + path_len, 0, file & 255, file >> 8, path_len,
+                         0x00, 0x3f, 0xff, 0x7f };
+    size_t off = 11 + path_len;
+    memcpy(req + off, (uint8_t[]){3, 4, 0, 0, 0, 0, 0}, 7);
+    uint32_t node, port;
+    uint8_t reply[512];
+    int sock = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
+    if (sock < 0) return 1;
+    ssize_t n = -1;
+    if (qrtr_find_svc_port(sock, QMI_SERVICE_UIM, &node, &port) == 0)
+        n = qrtr_qmi_sync(sock, node, port, 1, 0x0020, req, off + 7, reply, sizeof(reply));
+    close(sock);
+    if (qmi_resp_error(reply, n) || n != 7 + (reply[5] | (reply[6] << 8))) return 1;
+    for (size_t pos = 7; pos + 3 <= (size_t)n;) {
+        unsigned tag = reply[pos], len = reply[pos + 1] | (reply[pos + 2] << 8);
+        pos += 3;
+        if (pos + len > (size_t)n) break;
+        if (tag == 0x11 && len > 2 && len == 2u + (reply[pos] | (reply[pos + 1] << 8))) {
+            for (size_t i = 2; i < len; i++) printf("%02x", reply[pos + i]);
+            putchar('\n');
+            return 0;
+        }
+        pos += len;
+    }
+    return 1;
 }
 
 /* -------------------- Native QMI WMS (Service 5) SMS Engine -------------------- */
@@ -1392,6 +1433,8 @@ int main(int argc, char **argv) {
         printf("{\"ok\":false,\"error\":\"missing subcommand\"}\n");
         return 1;
     }
+    if (strcmp(argv[1], "uim-read-ef") == 0)
+        return argc == 4 ? read_uim_ef(argv[2], argv[3]) : 1;
     if (strcmp(argv[1], "at") == 0 && argc >= 3) {
         return run_at_command(argv[2]);
     }

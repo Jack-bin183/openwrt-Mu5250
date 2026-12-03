@@ -46,6 +46,7 @@ typedef struct {
     gboolean cold_init;
     guint32 rx_pipe;
     guint32 tx_pipe;
+    guint32 subscription; /* WDS: 0=firmware default, 1=primary, 2=secondary */
     guint32 ip_family; /* 46 = dual-stack (default), 4 = IPv4-only, 6 = IPv6-only */
 
     /* Output state */
@@ -124,6 +125,7 @@ static void on_packet_service_status(QmiClientWds *client,
 static void write_state_and_hold(AppCtx *ctx)
 {
     GString *s = g_string_new("");
+    g_string_append_printf(s, "WDS_SUBSCRIPTION=%u\n", ctx->subscription);
     g_string_append_printf(s, "MUX_ID=%u\n", ctx->mux_id);
     g_string_append_printf(s, "EP_IFACE=%u\n", ctx->ep_iface);
     g_string_append_printf(s, "PDH4=%u\n", ctx->pdh4);
@@ -253,6 +255,20 @@ static void on_v6_start_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *c
     qmi_message_wds_get_current_settings_input_unref(in);
 }
 
+/* Secondary manual APNs use call-local credentials on the bound WDS CID. */
+static void configure_auth(QmiMessageWdsStartNetworkInput *in)
+{
+    const gchar *auth = g_getenv("U60_CALL_AUTH");
+    if (!auth) return;
+    QmiWdsAuthentication pref = QMI_WDS_AUTHENTICATION_NONE;
+    if (!strcmp(auth, "PAP") || !strcmp(auth, "BOTH")) pref |= QMI_WDS_AUTHENTICATION_PAP;
+    if (!strcmp(auth, "CHAP") || !strcmp(auth, "BOTH")) pref |= QMI_WDS_AUTHENTICATION_CHAP;
+    qmi_message_wds_start_network_input_set_authentication_preference(in, pref, NULL);
+    const gchar *user = g_getenv("U60_CALL_USER"), *pass = g_getenv("U60_CALL_PASS");
+    if (user && *user) qmi_message_wds_start_network_input_set_username(in, user, NULL);
+    if (pass && *pass) qmi_message_wds_start_network_input_set_password(in, pass, NULL);
+}
+
 static void on_v6_ip_family_ready(QmiClientWds *client, GAsyncResult *res, AppCtx *ctx)
 {
     GError *err = NULL;
@@ -269,6 +285,7 @@ static void on_v6_ip_family_ready(QmiClientWds *client, GAsyncResult *res, AppCt
     qmi_message_wds_set_ip_family_output_unref(out);
 
     QmiMessageWdsStartNetworkInput *in = qmi_message_wds_start_network_input_new();
+    configure_auth(in);
     if (ctx->profile_3gpp > 0)
         qmi_message_wds_start_network_input_set_profile_index_3gpp(in, ctx->profile_3gpp, NULL);
     if (ctx->apn && ctx->apn[0])
@@ -302,6 +319,77 @@ static void on_v6_bind_mux_ready(QmiClientWds *client, GAsyncResult *res, AppCtx
     qmi_message_wds_set_ip_family_input_unref(in);
 }
 
+static void on_v4_bind_mux_ready(QmiClientWds *, GAsyncResult *, AppCtx *);
+
+static void bind_mux(AppCtx *ctx, QmiClientWds *client)
+{
+    QmiMessageWdsBindMuxDataPortInput *in = qmi_message_wds_bind_mux_data_port_input_new();
+    qmi_message_wds_bind_mux_data_port_input_set_endpoint_info(
+        in, QMI_DATA_ENDPOINT_TYPE_EMBEDDED, ctx->ep_iface, NULL);
+    qmi_message_wds_bind_mux_data_port_input_set_mux_id(in, ctx->mux_id, NULL);
+    qmi_message_wds_bind_mux_data_port_input_set_client_type(
+        in, QMI_WDS_CLIENT_TYPE_TETHERED, NULL);
+
+    qmi_client_wds_bind_mux_data_port(client, in, 10, NULL,
+                                      (GAsyncReadyCallback)(client == ctx->wds6 ? on_v6_bind_mux_ready : on_v4_bind_mux_ready), ctx);
+    qmi_message_wds_bind_mux_data_port_input_unref(in);
+}
+
+static void on_subscription_ready(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
+{
+    GError *err = NULL;
+    QmiMessage *reply = qmi_device_command_full_finish(dev, res, &err);
+    guint16 len = 0;
+    const guint8 *r = reply ? qmi_message_get_raw_tlv(reply, 2, &len) : NULL;
+    gboolean ok = r && len == 4 && r[0] == 0 && r[1] == 0;
+    gboolean readback = reply && qmi_message_get_message_id(reply) == 0x00b0;
+    if (!ok)
+        g_printerr("u60-qmi-wwan: WDS subscription %u request failed (%s, QMI error %d)\n",
+                   ctx->subscription, err ? err->message : "reply", r && len == 4 ? r[2] | (r[3] << 8) : -1);
+    if (ok && readback) {
+        const guint8 *value = qmi_message_get_raw_tlv(reply, 0x10, &len);
+        guint32 expected = GUINT32_TO_LE(ctx->subscription);
+        ok = value && len == sizeof(expected) && !memcmp(value, &expected, sizeof(expected));
+        if (!ok) g_printerr("u60-qmi-wwan: WDS subscription readback missing or mismatched\n");
+    }
+    g_clear_error(&err);
+    if (reply) qmi_message_unref(reply);
+    if (ctx->shutting_down) return;
+    if (!ok) { start_teardown(ctx, 1); return; }
+    /* Allocation is serial: WDS6 is allocated only after the WDS4 flow. */
+    QmiClientWds *wds = ctx->wds6 ? ctx->wds6 : ctx->wds4;
+    if (readback) {
+        g_printerr("u60-qmi-wwan: IPv%d WDS CID %u verified subscription %u\n",
+                   ctx->wds6 ? 6 : 4, qmi_client_get_cid(QMI_CLIENT(wds)), ctx->subscription);
+        bind_mux(ctx, wds);
+        return;
+    }
+    QmiClient *client = QMI_CLIENT(wds);
+    QmiMessage *get = qmi_message_new(QMI_SERVICE_WDS, qmi_client_get_cid(client),
+                                      qmi_client_get_next_transaction_id(client), 0x00b0);
+    qmi_device_command_full(dev, get, NULL, 10, NULL,
+                            (GAsyncReadyCallback)on_subscription_ready, ctx);
+    qmi_message_unref(get);
+}
+
+static void bind_subscription(AppCtx *ctx, QmiClientWds *wds)
+{
+    /* Stock with both GW sessions uses the existing firmware default. */
+    if (!ctx->subscription) { bind_mux(ctx, wds); return; }
+    QmiClient *client = QMI_CLIENT(wds);
+    guint32 sub_le = GUINT32_TO_LE(ctx->subscription);
+    /* WDS Bind Subscription (generated API appeared in libqmi 1.37).
+     * Address the resident CID: a separate qmicli client can't bind this call. */
+    QmiMessage *req = qmi_message_new(QMI_SERVICE_WDS, qmi_client_get_cid(client),
+                                      qmi_client_get_next_transaction_id(client), 0x00af);
+    if (qmi_message_add_raw_tlv(req, 0x01, (const guint8 *)&sub_le, sizeof(sub_le), NULL))
+        qmi_device_command_full(ctx->dev, req, NULL, 10, NULL,
+                                (GAsyncReadyCallback)on_subscription_ready, ctx);
+    else
+        start_teardown(ctx, 1);
+    qmi_message_unref(req);
+}
+
 static void on_wds6_allocated(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
 {
     GError *err = NULL;
@@ -314,16 +402,7 @@ static void on_wds6_allocated(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
     }
     ctx->wds6 = QMI_CLIENT_WDS(client);
 
-    QmiMessageWdsBindMuxDataPortInput *in = qmi_message_wds_bind_mux_data_port_input_new();
-    qmi_message_wds_bind_mux_data_port_input_set_endpoint_info(
-        in, QMI_DATA_ENDPOINT_TYPE_EMBEDDED, ctx->ep_iface, NULL);
-    qmi_message_wds_bind_mux_data_port_input_set_mux_id(in, ctx->mux_id, NULL);
-    qmi_message_wds_bind_mux_data_port_input_set_client_type(
-        in, QMI_WDS_CLIENT_TYPE_TETHERED, NULL);
-
-    qmi_client_wds_bind_mux_data_port(ctx->wds6, in, 10, NULL,
-                                      (GAsyncReadyCallback)on_v6_bind_mux_ready, ctx);
-    qmi_message_wds_bind_mux_data_port_input_unref(in);
+    bind_subscription(ctx, ctx->wds6);
 }
 
 /* ---- IPv4 WDS flow ---- */
@@ -434,6 +513,7 @@ static void on_v4_ip_family_ready(QmiClientWds *client, GAsyncResult *res, AppCt
     qmi_message_wds_set_ip_family_output_unref(out);
 
     QmiMessageWdsStartNetworkInput *in = qmi_message_wds_start_network_input_new();
+    configure_auth(in);
     if (ctx->profile_3gpp > 0)
         qmi_message_wds_start_network_input_set_profile_index_3gpp(in, ctx->profile_3gpp, NULL);
     if (ctx->apn && ctx->apn[0])
@@ -479,16 +559,7 @@ static void on_wds4_allocated(QmiDevice *dev, GAsyncResult *res, AppCtx *ctx)
     }
     ctx->wds4 = QMI_CLIENT_WDS(client);
 
-    QmiMessageWdsBindMuxDataPortInput *in = qmi_message_wds_bind_mux_data_port_input_new();
-    qmi_message_wds_bind_mux_data_port_input_set_endpoint_info(
-        in, QMI_DATA_ENDPOINT_TYPE_EMBEDDED, ctx->ep_iface, NULL);
-    qmi_message_wds_bind_mux_data_port_input_set_mux_id(in, ctx->mux_id, NULL);
-    qmi_message_wds_bind_mux_data_port_input_set_client_type(
-        in, QMI_WDS_CLIENT_TYPE_TETHERED, NULL);
-
-    qmi_client_wds_bind_mux_data_port(ctx->wds4, in, 10, NULL,
-                                      (GAsyncReadyCallback)on_v4_bind_mux_ready, ctx);
-    qmi_message_wds_bind_mux_data_port_input_unref(in);
+    bind_subscription(ctx, ctx->wds4);
 }
 
 static void start_wds_dial(AppCtx *ctx)
@@ -840,12 +911,14 @@ int main(int argc, char **argv)
     ctx.tx_pipe = 30;
     ctx.ip_family = 46;
 
+    gint opt_sub = 0;
     gint opt_node = 3, opt_ep = 1, opt_mux = 1, opt_prof = 1, opt_rx = 2, opt_tx = 30, opt_ipf = 46;
     gchar *opt_apn = NULL;
     gchar *opt_state = NULL;
     gboolean opt_cold = FALSE;
 
     GOptionEntry entries[] = {
+        { "subscription", 0, 0, G_OPTION_ARG_INT, &opt_sub, "WDS subscription: 0=default, 1=primary, 2=secondary", "SUB" },
         { "node",       'n', 0, G_OPTION_ARG_INT,      &opt_node,  "QRTR modem node ID (default: 3)", "ID" },
         { "ep-iface",   'i', 0, G_OPTION_ARG_INT,      &opt_ep,    "Embedded endpoint iface number (default: 1)", "NUM" },
         { "mux-id",     'm', 0, G_OPTION_ARG_INT,      &opt_mux,   "RMNET mux ID (default: 1)", "MUX" },
@@ -870,6 +943,8 @@ int main(int argc, char **argv)
     }
     g_option_context_free(opt_ctx);
 
+    if (opt_sub < 0 || opt_sub > 2) return 2;
+    ctx.subscription = (guint32)opt_sub;
     ctx.node_id = (guint32)opt_node;
     ctx.ep_iface = (guint32)opt_ep;
     ctx.mux_id = (guint8)opt_mux;

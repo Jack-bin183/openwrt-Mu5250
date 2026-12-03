@@ -32,6 +32,7 @@
 		},
 		"write": {
 			"file": {
+				"/usr/sbin/u60-sim": [ "exec" ],
 				"/tmp/.u60-wifi-req.json": [ "write" ],
 				"/tmp/.u60-rep-req.json": [ "write" ],
 				"/tmp/.u60-theme-req.json": [ "write" ],

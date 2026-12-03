@@ -238,6 +238,28 @@ return view.extend({
 		var hwSection = E('div', { 'class': 'cbi-section' }, [
 			E('h3', {}, [ 'SIM 卡 · 设备信息 · 电源与温控' ])
 		]);
+		var simNames = { internal: '内置卡', external: '外插卡', none: '无活动订阅' };
+		var current = m.current_sim;
+		var page = this;
+		var simRow = E('div', { 'style': 'display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:8px 0 14px;' }, [
+			E('span', {}, '当前数据卡：'), E('strong', { 'aria-live': 'polite' }, page.simPending ? '正在切换…' : (simNames[current] || '未知'))
+		]);
+		['external', 'internal'].forEach(function(slot) {
+			var button = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-action', 'click': function() {
+				if (page.simPending || !window.confirm('切换到' + simNames[slot] + '会中断当前蜂窝连接，继续吗？')) return;
+				page.simPending = true;
+				simRow.querySelectorAll('button').forEach(function(b) { b.disabled = true; });
+				simRow.querySelector('strong').textContent = '正在切换…';
+				return fs.exec('/usr/sbin/u60-sim', ['set', slot]).then(function(res) {
+					if (res.code !== 0 || (res.stdout || '').trim() !== slot) throw new Error(res.stderr || '未确认目标订阅');
+				}).catch(function(err) {
+					ui.addNotification(null, E('p', {}, '切换失败：' + err.message));
+				}).finally(function() { page.simPending = false; });
+			} }, '使用' + simNames[slot]);
+			button.disabled = !!page.simPending || current === slot || !L.hasViewPermission();
+			simRow.appendChild(button);
+		});
+		hwSection.appendChild(simRow);
 		var rcm = Number((p.rev_chg_mode != null ? p.rev_chg_mode : p.reverse_charge_mode) || 0);
 		var pModeMap = {
 			'otg': (rcm === 2) ? '18W 快充供电' : '反向供电 (OTG)',

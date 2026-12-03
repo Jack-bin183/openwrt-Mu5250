@@ -273,6 +273,9 @@ function decode_sms_pdu_summary(hex_str) {
 let prev_rx = null, prev_tx = null, prev_net_ms = 0;
 let prev_cpu_total = 0, prev_cpu_idle = 0;
 let prev_iccid = null;
+let prev_sim_session = null;
+let sim_session = 'unknown';
+let current_sim = 'unknown';
 let prev_wan_v4 = '';
 let last_valid_diag_ts = '';
 let invalidated_diag_ts = '';
@@ -287,7 +290,7 @@ let cached_modem = {
 };
 let cached_slow = {
 	qci: 0, qci2: 0, ambr_dl_mbps: 0, ambr_ul_mbps: 0, dnn: '', ambr_source: '',
-	imei: '', original_imei: '', iccid: '', imsi: '', sim_state: 'ready',
+	imei: '', original_imei: '', iccid: '', imsi: '', sim_state: 'initializing',
 	spn: '', spn_b2: 0, nitz_long: '', nitz_short: '', pnn_long: '', zh_long: '', eons_long: '', op_source: '',
 	mode_pref: 'auto', net_sel_mode: 'auto', lte_bands: '', nr_sa_bands: '', nr_nsa_bands: '',
 	sms_count: 0, sms_latest_sender: '', sms_latest_text: '', sms_latest_time: '', sms_meta: []
@@ -323,51 +326,39 @@ function decode_iccid_bcd(bytes) {
 	return (length(raw) >= 15) ? raw : '';
 }
 
+function read_sim_ef(name) {
+	// Both is the stock B31 baseline: its primary GW application was in use.
+	if (sim_session != 'external' && sim_session != 'internal' && sim_session != 'both') return [];
+	let slot = sim_session == 'internal' ? 'internal' : 'external';
+	let raw = sh(`/usr/sbin/u60-nas-ctl uim-read-ef ${slot} ${name}`);
+	return match(raw, /^([0-9a-f]{2})+$/i) ? hex_to_bytes(raw) : [];
+}
+
 function read_uim_iccid() {
-	let uim_iccid = sh('qmicli -d qrtr://3 --uim-read-transparent=0x3F00,0x2FE2');
-	let rm = match(uim_iccid, /Read result:\s*([0-9A-Fa-f:]+)/);
-	if (rm) {
-		let b = hex_to_bytes(replace(rm[1], /[^0-9A-Fa-f]/g, ''));
-		if (length(b) >= 9) {
-			let dec = decode_iccid_bcd(b);
-			if (length(dec) >= 15)
-				return { state: 'ready', iccid: dec };
-		}
+	let b = read_sim_ef('iccid');
+	if (length(b) >= 9) {
+		let dec = decode_iccid_bcd(b);
+		if (length(dec) >= 15) return { state: 'ready', iccid: dec };
 	}
-	let cs = sh('qmicli -d qrtr://3 --uim-get-card-status');
-	let slot1 = split(cs, 'Slot [2]:')[0] || cs;
-	if (index(slot1, "Card state: 'absent'") >= 0 || index(slot1, "Card state: 'error") >= 0)
-		return { state: 'absent', iccid: '' };
-	if (index(slot1, "Card state: 'present'") >= 0 && index(slot1, "Application state: 'ready'") >= 0) {
-		let imsi_fb = read_uim_imsi();
-		return { state: 'ready', iccid: imsi_fb ? ('IMSI-' + imsi_fb) : 'SIM-READY' };
-	}
-	if (index(slot1, "Card state: 'present'") >= 0)
-		return { state: 'initializing', iccid: '' };
-	return { state: cached_slow.sim_state || 'absent', iccid: '' };
+	// A provisioned session may be waiting for PIN/initialization. An EF
+	// read failure does not establish physical removal or a new identity.
+	return { state: 'initializing', iccid: '' };
 }
 
 function read_uim_imsi() {
-	let uim_imsi = sh('qmicli -d qrtr://3 --uim-read-transparent=0x3F00,0x7FFF,0x6F07');
-	let rm = match(uim_imsi, /Read result:\s*([0-9A-Fa-f:]+)/);
-	if (rm) {
-		let b = hex_to_bytes(replace(rm[1], /[^0-9A-Fa-f]/g, ''));
-		if (length(b) >= 8) {
-			let d1 = (b[1] >> 4) & 0x0f;
-			let rest = swap_bcd(b, 2, (length(b) - 2) * 2);
-			let imsi_s = (d1 <= 9 ? ('' + d1) : '') + rest;
-			if (length(imsi_s) >= 14) return imsi_s;
-		}
+	let b = read_sim_ef('imsi');
+	if (length(b) >= 8) {
+		let d1 = (b[1] >> 4) & 0x0f;
+		let rest = swap_bcd(b, 2, (length(b) - 2) * 2);
+		let imsi_s = (d1 <= 9 ? ('' + d1) : '') + rest;
+		if (length(imsi_s) >= 14) return imsi_s;
 	}
 	return '';
 }
 
 function read_uim_spn() {
 	// 3GPP TS 31.102 EF_SPN (0x6F46): byte 0 = display condition, bytes 1..16 = SPN string
-	let uim_spn = sh('qmicli -d qrtr://3 --uim-read-transparent=0x3F00,0x7FFF,0x6F46');
-	let rm = match(uim_spn, /Read result:\s*([0-9A-Fa-f:]+)/);
-	if (!rm) return { spn: '', b2: 0 };
-	let b = hex_to_bytes(replace(rm[1], /[^0-9A-Fa-f]/g, ''));
+	let b = read_sim_ef('spn');
 	if (length(b) < 2) return { spn: '', b2: 0 };
 	let b2 = (b[0] >> 1) & 1;
 	if (b[1] == 0x80) {
@@ -395,8 +386,8 @@ function poll_operator_names() {
 	}
 	let pj = json(sh(`/usr/sbin/u60-nas-ctl plmn-name '${cached_modem.mcc}' '${cached_modem.mnc}'`) || '{}');
 	if (pj && pj.ok) {
-		if (pj.spn && length(pj.spn) > 0) cached_slow.spn = pj.spn;
-		if (pj.spn_b2 != null && pj.spn_b2 >= 0) cached_slow.spn_b2 = pj.spn_b2;
+		if (sim_session != 'internal' && pj.spn && length(pj.spn) > 0) cached_slow.spn = pj.spn;
+		if (sim_session != 'internal' && pj.spn_b2 != null && pj.spn_b2 >= 0) cached_slow.spn_b2 = pj.spn_b2;
 		cached_slow.nitz_long = pj.nitz_long || '';
 		cached_slow.nitz_short = pj.nitz_short || '';
 		cached_slow.pnn_long = pj.pnn_long || '';
@@ -426,6 +417,7 @@ function clear_sim_session_cache(sim_st) {
 	cached_slow.eons_long = '';
 	cached_slow.op_source = '';
 	cached_slow.sim_state = sim_st;
+	cached_slow.sms_meta = [];
 	cached_slow.sms_count = 0;
 	cached_slow.sms_latest_sender = '';
 	cached_slow.sms_latest_text = '';
@@ -433,11 +425,26 @@ function clear_sim_session_cache(sim_st) {
 }
 
 function poll_sim_hotswap() {
-	let u = read_uim_iccid();
+	sim_session = sh('/usr/sbin/u60-sim status');
+	current_sim = (sim_session == 'both') ? sh('/usr/sbin/u60-sim current') : sim_session;
+	if (current_sim != 'external' && current_sim != 'internal' && current_sim != 'none') current_sim = 'unknown';
+	if (sim_session != 'external' && sim_session != 'internal' && sim_session != 'both' && sim_session != 'none') {
+		sim_session = 'unknown'; // transient lock/QRTR failure: retry without disrupting data
+		return false;
+	}
+	let changed = prev_sim_session != null && prev_sim_session != sim_session;
+	prev_sim_session = sim_session;
+	if (changed) {
+		prev_iccid = null;
+		clear_sim_session_cache('initializing');
+		// start_service itself respects mobile-data.disabled and airplane mode.
+		system('/etc/init.d/u60-5g restart >/dev/null 2>&1 &');
+	}
+	let u = sim_session == 'none' ? { state: 'absent', iccid: '' } : read_uim_iccid();
 	if (u.state != 'ready') {
 		let was_ready = (prev_iccid != null && prev_iccid != '');
 		clear_sim_session_cache(u.state);
-		prev_iccid = '';
+		if (u.state == 'absent') prev_iccid = '';
 		cached_modem.registered = false;
 		cached_modem.roaming = false;
 		cached_modem.rat = (u.state == 'initializing') ? '识卡中' : '无卡';
@@ -451,7 +458,7 @@ function poll_sim_hotswap() {
 		cached_modem.bandwidth_mhz = 0;
 		cached_modem.signal_bars = 0;
 		cached_modem.carriers = [];
-		if (was_ready) {
+		if (was_ready && u.state == 'absent') {
 			// Flush stale WAN addresses immediately when SIM is physically removed
 			system('ip -4 addr flush dev rmnet_data0 >/dev/null 2>&1; ip -6 addr flush dev rmnet_data0 scope global >/dev/null 2>&1');
 		}
@@ -460,7 +467,7 @@ function poll_sim_hotswap() {
 
 	// SIM is ready with valid ICCID
 	let cur_iccid = u.iccid;
-	let swapped = (prev_iccid != null && cur_iccid != prev_iccid);
+	let swapped = changed || (prev_iccid != null && cur_iccid != prev_iccid);
 	cached_slow.sim_state = 'ready';
 	cached_slow.iccid = cur_iccid;
 
@@ -492,7 +499,7 @@ function poll_sim_hotswap() {
 		// Arm OTA QoS switch + SMS routes, and bounce u60-5g so new SIM gets a clean PDU session
 		system(`${QMI_DIAG} arm-ambr >/dev/null 2>&1`);
 		system('/usr/sbin/u60-nas-ctl sms-init >/dev/null 2>&1 &');
-		system('/etc/init.d/u60-5g restart >/dev/null 2>&1 &');
+		if (!changed) system('/etc/init.d/u60-5g restart >/dev/null 2>&1 &');
 		ambr_fast_retries = 15;
 	} else if (!cached_slow.imsi) {
 		cached_slow.imsi = read_uim_imsi();
@@ -2311,6 +2318,7 @@ function build_full_state(ui_active) {
 		spn: cached_slow.spn,
 		plmn_name: cached_modem.plmn_name,
 		roaming: cached_modem.roaming,
+		sim_session, current_sim,
 		sim_state: cached_slow.sim_state,
 		rat: cached_modem.rat,
 		band: cached_modem.band,
@@ -2394,6 +2402,7 @@ function build_full_state(ui_active) {
 		/* Rich structured sections for LuCI & iPhone WebApp */
 		modem: {
 			...cached_modem,
+			sim_session, current_sim,
 			sim_state: cached_slow.sim_state,
 			spn: cached_slow.spn,
 			nitz_long: cached_slow.nitz_long,

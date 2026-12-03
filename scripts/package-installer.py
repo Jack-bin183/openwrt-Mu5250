@@ -156,6 +156,7 @@ REQUIRED_BINS = {
     "usr/sbin/u60-ipa-ctl": BIN_DIR / "u60-ipa-ctl",
     "usr/sbin/u60-qmi-wwan": BIN_DIR / "u60-qmi-wwan",
     "usr/sbin/u60-nas-ctl": BIN_DIR / "u60-nas-ctl",
+    "usr/sbin/u60-sim": BIN_DIR / "u60-sim",
     "usr/sbin/u60-nsmount": BIN_DIR / "u60-nsmount",
     "usr/sbin/u60-screen-ui": BIN_DIR / "u60-screen-ui",
     "usr/sbin/u60-bootsplash": BIN_DIR / "u60-bootsplash",

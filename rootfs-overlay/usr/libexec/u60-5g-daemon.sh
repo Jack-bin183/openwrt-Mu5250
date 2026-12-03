@@ -221,6 +221,16 @@ sysctl -qw net.ipv6.conf.default.forwarding=1
 run_qmi_diag arm-ambr >/dev/null 2>&1 || :
 
 # Apply user APN & PDP IP-family configuration from /data/openwrt-custom/state/apn-cfg.json if present
+# Resolve live GW provisioning once per dial. Never guess across a switch.
+case "$(/usr/sbin/u60-sim status)" in
+	external) SUB=1 ;;
+	internal) SUB=2 ;;
+	both) SUB=0 ;; # stock's dual-provisioned default
+	*) log "Waiting for a usable SIM subscription"; exit 1 ;;
+esac
+PROFILE=1
+if [ "$SUB" = 2 ]; then PROFILE=0; fi
+unset U60_CALL_USER U60_CALL_PASS U60_CALL_AUTH
 APN_CFG="/data/openwrt-custom/state/apn-cfg.json"
 IP_FAM=46
 APN_ARGS=""
@@ -241,10 +251,14 @@ if [ -s "$APN_CFG" ]; then
 		*) cfg_auth="NONE" ;;
 	esac
 	if [ "$cfg_mode" = "manual" ] && [ -n "$cfg_apn" ]; then
-		qmicli -d qrtr://3 --wds-modify-profile="3gpp,1,apn=${cfg_apn},pdp-type=${cfg_pdp},auth=${cfg_auth},username=${cfg_user},password=${cfg_pass}" >/dev/null 2>&1 || :
+		if [ "$SUB" = 2 ]; then
+			export U60_CALL_AUTH="$cfg_auth" U60_CALL_USER="$cfg_user" U60_CALL_PASS="$cfg_pass"
+		else
+			qmicli -d qrtr://3 --wds-modify-profile="3gpp,1,apn=${cfg_apn},pdp-type=${cfg_pdp},auth=${cfg_auth},username=${cfg_user},password=${cfg_pass}" >/dev/null 2>&1 || :
+		fi
 		APN_ARGS="--apn=$cfg_apn"
 		log "Applying custom APN configuration: apn=$cfg_apn pdp=$cfg_pdp auth=$cfg_auth"
-	else
+	elif [ "$SUB" != 2 ]; then
 		auto_apn=""
 		uim_imsi="$(qmicli -d qrtr://3 --uim-get-card-status 2>/dev/null || :)"
 		srv_out="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"
@@ -265,7 +279,7 @@ fi
 
 log "Starting u60-qmi-wwan 5G session manager (${COLD_FLAG:-warm} ip-family=$IP_FAM rx=$RX_PIPE tx=$TX_PIPE)"
 # shellcheck disable=SC2086
-/usr/sbin/u60-qmi-wwan --node=3 --ep-iface=1 --mux-id=1 --profile=1 \
+/usr/sbin/u60-qmi-wwan --node=3 --ep-iface=1 --mux-id=1 --profile="$PROFILE" --subscription="$SUB" \
 	--ip-family="$IP_FAM" $APN_ARGS \
 	--rx-pipe="$RX_PIPE" --tx-pipe="$TX_PIPE" \
 	$COLD_FLAG --state-file="$STATE_FILE" &

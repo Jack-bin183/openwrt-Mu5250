@@ -154,7 +154,9 @@ QMI_LIBS="-L$TGT_DIR/usr/lib -Wl,-rpath-link,$TGT_DIR/usr/lib -lqmi-glib -lqrtr-
 "$CC" $COMMON_CFLAGS $QMI_CFLAGS "$REPO_ROOT/src/u60-qmi-wwan.c" -Wl,--gc-sections $QMI_LIBS -o "$OUT_BIN_DIR/u60-qmi-wwan"
 "$CC" $COMMON_CFLAGS $QMI_CFLAGS "$REPO_ROOT/src/u60-nas-ctl.c"  -Wl,--gc-sections $QMI_LIBS -o "$OUT_BIN_DIR/u60-nas-ctl"
 
-for b in unshare u60-ipa-ctl u60-nsmount u60-qmi-diag u60-voiced u60-qmi-wwan u60-nas-ctl; do
+"$CC" $COMMON_CFLAGS "$REPO_ROOT/src/u60-sim.c" -Wl,--gc-sections -o "$OUT_BIN_DIR/u60-sim"
+
+for b in unshare u60-ipa-ctl u60-nsmount u60-qmi-diag u60-voiced u60-qmi-wwan u60-nas-ctl u60-sim; do
     [ -f "$OUT_BIN_DIR/$b" ] && "$STRIP" "$OUT_BIN_DIR/$b" && chmod 0755 "$OUT_BIN_DIR/$b"
 done
 for b in procd dropbearconvert; do

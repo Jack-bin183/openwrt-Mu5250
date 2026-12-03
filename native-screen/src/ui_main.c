@@ -22,6 +22,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -157,6 +158,7 @@ enum {
     ACT_VOICE_MUTE,
     ACT_VOICE_VM_READ,
     ACT_VOICE_CLEAR_BADGES,
+    ACT_SIM_SET,
     ACT_PLMN_AUTO,
     ACT_PLMN_SCAN,
     ACT_PLMN_SELECT,
@@ -482,6 +484,11 @@ typedef struct {
     uint32_t nr_mask;
     uint32_t lte_mask;
     int      bands_seeded;
+    uint32_t sim_poll_ms;
+    int      sim_queued;
+    pid_t    sim_pid;
+    int      sim_slot;   /* 0=unknown, 1=internal, 2=external, 3=both, 4=none */
+    int      sim_target; /* 0 = status only */
     int      plmn_manual_tab;
     int      plmn_arm_idx;
     uint32_t plmn_arm_until;
@@ -2680,7 +2687,7 @@ static void draw_pull_shade(gfx_ctx_t *g, ui_nav_t *nv, const u60_state_t *s,
 /* ============================================================================
  * PAGE 0: HOME DASHBOARD
  * ============================================================================ */
-static void draw_page_home(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
+static void draw_page_home(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv, const gfx_theme_t *th)
 {
     char buf[96], v1[24], u1[12], v2[24], u2[12];
     int pkind = power_mode_kind(s);
@@ -2688,7 +2695,23 @@ static void draw_page_home(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t
 
     /* 1. Cellular Hero Card (y=34, h=90): opens Page 0 (网络) */
     gfx_glass_card(g, 10, 34, 300, 90, 16, 0);
-    gfx_hit_add(g, 10, 34, 300, 90, ACT_GOTO_PAGE, 0);
+    gfx_hit_add(g, 10, 34, 145, 90, ACT_GOTO_PAGE, 0);
+    gfx_hit_add(g, 155, 95, 155, 29, ACT_GOTO_PAGE, 0);
+    const int switching = nv->sim_pid > 0 && nv->sim_target != 0;
+    const char *caption = switching ? "正在切换…" :
+        (nv->sim_slot == 1 || nv->sim_slot == 2) ? "当前数据卡" : "数据卡待确认";
+    gfx_text_vcenter(g, FONT_UI, 11, 228, 46, caption, th->txt_sub, 240, ALIGN_CENTER);
+    for (int i = 0; i < 2; i++) {
+        int slot = i == 0 ? 2 : 1;  /* External first, matching the physical slot order. */
+        int x = 157 + 72 * i;
+        int active = nv->sim_slot == slot;
+        gfx_col_t c = active ? RGB(14, 116, 120) : th->txt_muted;
+        gfx_round_rect(g, x, 56, 68, 31, 12, c, active ? 245 : 26, c, active ? 255 : 90);
+        gfx_text_vcenter(g, FONT_UI, 14, x + 34, 72, i ? "内置卡" : "外插卡",
+                         active ? RGB(255,255,255) : th->txt_main, 255, ALIGN_CENTER);
+        if (!active && !switching && !s->airplane_mode)
+            gfx_hit_add(g, x - 1, 52, 71, 42, ACT_SIM_SET, slot);
+    }
 
     const char *rat_s = norm_rat_label(s);
 
@@ -2704,33 +2727,16 @@ static void draw_page_home(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t
     }
 
     if (s->airplane_mode) {
-        int slw = gfx_text_vcenter(g, FONT_UI, 12, 294, 68, "射频已关闭", RGB(245, 158, 11), 245, ALIGN_RIGHT);
-        gfx_disc(g, (float)(294 - slw - 7), 68.0f, 2.8f, RGB(245, 158, 11), 245);
         gfx_text_base(g, FONT_UI, 12, 24, 111, "蜂窝射频已关闭", th->txt_sub, 240, ALIGN_LEFT);
         gfx_text_base(g, FONT_UI, 12, 294, 111, "Wi-Fi 保持可用", th->txt_muted, 235, ALIGN_RIGHT);
     } else if (!s->registered) {
-        int slw = gfx_text_vcenter(g, FONT_UI, 12, 294, 68, "无信号", th->txt_muted, 235, ALIGN_RIGHT);
-        gfx_disc(g, (float)(294 - slw - 7), 68.0f, 2.8f, th->txt_muted, 220);
         gfx_text_base(g, FONT_UI, 12, 24, 111,
                       (!strcmp(s->sim_state, "absent") || !s->iccid[0]) ? "未检测到 SIM 卡" : "正在搜索网络...",
                       th->txt_sub, 240, ALIGN_LEFT);
         gfx_text_base(g, FONT_UI, 12, 294, 111, "-- dBm · SINR --", th->txt_muted, 225, ALIGN_RIGHT);
     } else {
-        const char *sig_lbl = (s->rsrp >= -85) ? "信号极佳" :
-                              ((s->rsrp >= -95) ? "信号良好" :
-                              ((s->rsrp >= -105) ? "信号一般" : "信号较弱"));
-        gfx_col_t sig_col   = (s->rsrp >= -95) ? th->ok : ((s->rsrp >= -105) ? th->warn : th->bad);
         const char *home_op = clean_carrier(s);
         int long_uelogo = (gfx_text_width(FONT_UI, 12, home_op) > 84);
-        int sig_cy = long_uelogo ? 58 : 68;
-        int slw = gfx_text_vcenter(g, FONT_UI, 12, 294, sig_cy, sig_lbl, sig_col, 245, ALIGN_RIGHT);
-        gfx_disc(g, (float)(294 - slw - 7), (float)sig_cy, 2.8f, sig_col, 245);
-        if (long_uelogo) {
-            if (s->bw_mhz > 0) snprintf(buf, sizeof(buf), "%s · %d MHz", s->band[0] ? s->band : "--", s->bw_mhz);
-            else snprintf(buf, sizeof(buf), "%s", s->band[0] ? s->band : "--");
-            gfx_text_vcenter(g, FONT_UI, 11, 294, 77, buf, th->txt_muted, 235, ALIGN_RIGHT);
-        }
-
         int hx = 24;
         if (long_uelogo) {
             int hop_max = (s->registered && s->roaming) ? 126 : 146;
@@ -3551,6 +3557,44 @@ static int draw_sub_tools(gfx_ctx_t *g, const u60_state_t *s, const ui_nav_t *nv
 /* ============================================================================
  * STANDALONE SUBPAGE: SYSTEM SETTINGS (SUB_SETTINGS)
  * ============================================================================ */
+/* Keep modem operations off the touch loop. The worker reports the observed slot
+ * in its low three exit bits and a failed set in bit 3. */
+static void start_sim_job(ui_nav_t *nv, int target, uint32_t now_ms)
+{
+    if (nv->sim_pid > 0) return;
+    nv->sim_target = target;
+    nv->sim_poll_ms = now_ms;
+    if (target) nv->sim_slot = 0;
+    pid_t pid = fork();
+    if (pid == 0) {
+        const char *slot = target == 1 ? "internal" : target == 2 ? "external" : "";
+        execl("/bin/sh", "sh", "-c",
+              "err=0; if [ -n \"$1\" ]; then /usr/sbin/u60-sim set \"$1\" || err=8; fi; "
+              "slot=$(/usr/sbin/u60-sim current) || slot=unknown; "
+              "case $slot in internal) n=1;; external) n=2;; both) n=3;; none) n=4;; *) n=0;; esac; "
+              "exit $((err+n))", "u60-sim-ui", slot, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) show_toast(nv, "无法启动 SIM 卡操作", now_ms);
+    else nv->sim_pid = pid;
+}
+
+static int poll_sim_job(ui_nav_t *nv, uint32_t now_ms)
+{
+    if (nv->sim_pid <= 0) return 0;
+    int status;
+    pid_t rc = waitpid(nv->sim_pid, &status, WNOHANG);
+    if (rc == 0 || (rc < 0 && errno == EINTR)) return 0;
+    nv->sim_pid = 0;
+    int code = rc > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : 127;
+    if (code <= 12) nv->sim_slot = code & 7;
+    if (nv->sim_target) {
+        if (code >= 8) show_toast(nv, "SIM 卡切换失败", now_ms);
+        else if (nv->sim_target != nv->sim_slot) show_toast(nv, "未能确认 SIM 卡切换", now_ms);
+    }
+    return 1;
+}
+
 static int draw_sub_settings(gfx_ctx_t *g, const u60_state_t *s, const gfx_theme_t *th)
 {
     char buf[96], hm[16];
@@ -3670,7 +3714,7 @@ static void draw_main_page(gfx_ctx_t *g, int page, const u60_state_t *s, const u
     /* Main Carousel Order (NUM_PAGES = 3): 0=网络, 1=首页 (Default Center), 2=WiFi */
     switch (page) {
     case 0: draw_page_network(g, s, nv, now_ms, th); break;
-    case 1: draw_page_home(g, s, th); break;
+    case 1: draw_page_home(g, s, nv, th); break;
     default: draw_page_wifi(g, s, nv, now_ms, th); break;
     }
 }
@@ -5700,6 +5744,14 @@ static void handle_action(int act, int param, int tap_x, ui_nav_t *nv, u60_state
             nv->scroll_y = 0;
         }
         break;
+    case ACT_SIM_SET:
+        if (nv->page == 1 && nv->subpage == SUB_NONE && !nv->in_cover && !s->airplane_mode &&
+            (param == 1 || param == 2) && param != nv->sim_slot && !(nv->sim_pid && nv->sim_target)) {
+            if (nv->sim_pid) { /* A read-only poll is finishing. Queue this tap. */
+                nv->sim_queued = param;
+            } else start_sim_job(nv, param, now_ms);
+        }
+        break;
     case ACT_DATA_TOGGLE: {
         if (s->airplane_mode) {
             show_toast(nv, "请先关闭飞行模式", now_ms);
@@ -6750,6 +6802,16 @@ int main(int argc, char **argv)
 
     while (!g_quit) {
         uint32_t now = mono_ms();
+        if (poll_sim_job(&nv, now)) dirty = 1;
+        if (nv.sim_queued && !nv.sim_pid) {
+            int target = nv.sim_queued;
+            nv.sim_queued = 0;
+            if (nv.page == 1 && nv.subpage == SUB_NONE && !nv.in_cover && !st.airplane_mode && target != nv.sim_slot)
+                start_sim_job(&nv, target, now);
+            dirty = 1;
+        }
+        if (nv.page == 1 && nv.subpage == SUB_NONE && !nv.in_cover && !nv.sim_pid && now - nv.sim_poll_ms >= 5000 && access("/tmp/u60-screen.awake", F_OK) == 0)
+            start_sim_job(&nv, 0, now);
         uint32_t dt_anim = now - last_anim_ms;
         if (dt_anim < 4) dt_anim = 4;
         if (dt_anim > 34) dt_anim = 34;
