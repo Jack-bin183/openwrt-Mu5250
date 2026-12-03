@@ -82,7 +82,7 @@ done
 # 识别当前是在「原厂中兴系统 WebSSH」还是「已装好的 OpenWrt 25.12.6 容器内」运行
 IN_CUSTOM_OPENWRT=0
 HOST_ROOT=""
-if [ "${container:-}" = "u60" ] || { [ -f /etc/openwrt_release ] && grep -q '25\.12\.6' /etc/openwrt_release 2>/dev/null; }; then
+if [ / -ef "$CUSTOM_BASE/current" ] || [ "${container:-}" = "u60" ] || { [ -f /etc/openwrt_release ] && grep -q '25\.12\.6' /etc/openwrt_release 2>/dev/null; }; then
 	[ -d /proc/1/root/etc ] || die "检测到处于容器环境但无法访问 /proc/1/root。"
 	IN_CUSTOM_OPENWRT=1
 	HOST_ROOT="/proc/1/root"
