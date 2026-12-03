@@ -408,6 +408,49 @@ MAC_5G="$(stock_uci_get wireless.main_5g.macaddr | tr 'A-F' 'a-f')"
 [ -n "$MAC_2G" ] || MAC_2G="02:52:50:00:01:fe"
 [ -n "$MAC_5G" ] || MAC_5G="02:52:50:00:02:fe"
 
+# Keep the firmware's own world as the baseline for the next upgrade.
+# Older builds have no baseline; compare to the incoming firmware by package name.
+restore_extra_apks() (
+	old=$1
+	new=$2
+	state=$3
+	baseline="$old/usr/share/u60/firmware-apk-world"
+	[ -r "$old/etc/apk/world" ] || return 1
+	[ -r "$baseline" ] || baseline="$new/usr/share/u60/firmware-apk-world"
+	# Ignore version changes of built-in packages. Keep the constraints on extras.
+	awk 'function name(s) {sub(/[<>=~@].*/, "", s); return s}
+	     FILENAME == ARGV[1] {base[name($0)] = 1; next}
+	     NF && !($0 ~ /^#/) && !(name($0) in base) {print}' \
+		"$baseline" "$old/etc/apk/world" > "$state/apk-upgrade-world.tmp" || return 1
+	mv -f "$state/apk-upgrade-world.tmp" "$state/apk-upgrade-world" || return 1
+	[ -s "$state/apk-upgrade-world" ] || return 0
+	set --
+	while IFS= read -r dep; do set -- "$@" "$dep"; done < "$state/apk-upgrade-world"
+	info "正在向新系统恢复 $# 个额外安装的软件包，并解析依赖。"
+	# Run the incoming APK client outside its target root so DNS and networking
+	# remain available. Package scripts execute in the staging root.
+	loader="$new/lib/ld-musl-aarch64.so.1"
+	"$loader" --library-path "$new/usr/lib:$new/lib" "$new/usr/bin/apk" \
+		--root "$new" --timeout 20 add -- "$@" || return 1
+	# Retain UCI settings belonging to old add-ons, including new config files.
+	for cfg in "$old"/etc/config/*; do
+		[ -f "$cfg" ] && [ ! -L "$cfg" ] || continue
+		file=${cfg##*/}
+		[ -f "$new/etc/config/$file" ] && [ -e "$new/usr/share/u60/firmware-configs/$file" ] && continue
+		[ ! -L "$new/etc/config/$file" ] || continue
+		cp -p "$cfg" "$new/etc/config/$file" || return 1
+	done
+)
+
+mkdir -p "$NEW_ROOT/usr/share/u60/firmware-configs"
+cp "$NEW_ROOT/etc/apk/world" "$NEW_ROOT/usr/share/u60/firmware-apk-world"
+for _config in "$NEW_ROOT"/etc/config/*; do
+	[ -f "$_config" ] && : > "$NEW_ROOT/usr/share/u60/firmware-configs/${_config##*/}"
+done
+if [ "$IS_UPGRADE" = 1 ]; then
+	restore_extra_apks "$CUSTOM_BASE/current" "$NEW_ROOT" "$STATE_DIR" || die "软件包恢复失败，尚未切换系统槽。请检查软件源、剩余空间及 $STATE_DIR/apk-upgrade-world 中的依赖。"
+fi
+
 SSID_SHOW="ZTE_U60Pro"
 if [ "$IS_UPGRADE" = "1" ]; then
 	OLD_ROOT="$CUSTOM_BASE/current"
