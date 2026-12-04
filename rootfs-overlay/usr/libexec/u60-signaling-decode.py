@@ -109,6 +109,24 @@ def rrc_message_name(value):
     return branch
 
 
+def ciphered_nas(payload):
+    # TS 24.501/24.301 security header types 2 and 4 include ciphering.
+    if len(payload) >= 8 and payload[:2] in (b'\x7e\x02', b'\x7e\x04'):
+        return True
+    return len(payload) >= 7 and payload[0] in (0x27, 0x47)
+
+
+def carries_ciphered_nas(value, in_nas=False):
+    if isinstance(value, dict):
+        return any(carries_ciphered_nas(v, in_nas or k.lower().startswith(('dedicatednas', 'nas-pdu')))
+                   for k, v in value.items())
+    if isinstance(value, (tuple, list)):
+        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str):
+            return carries_ciphered_nas(value[1], in_nas or value[0].lower().startswith(('dedicatednas', 'nas-pdu')))
+        return any(carries_ciphered_nas(v, in_nas) for v in value)
+    return in_nas and isinstance(value, bytes) and ciphered_nas(value)
+
+
 def decode_rrc(record):
     rat = record.get("rat")
     channel = record.get("channel")
@@ -141,6 +159,8 @@ def decode_rrc(record):
             name = rrc_message_name(value)
             if name:
                 result["name"] = name
+            if carries_ciphered_nas(value):
+                result.update(name=(name or type_name) + " / NAS（已加密）", nas_encrypted=True)
             return result
         except Exception as exc:
             errors.append({"asn1_type": type_name, "error": "%s: %s" % (type(exc).__name__, exc)})
@@ -179,6 +199,9 @@ def nas_text_tree(text):
 
 def decode_nas(record):
     payload = bytes.fromhex(record.get("payload_hex", ""))
+    if ciphered_nas(payload):
+        return {"decoded": False, "name": "NAS（已加密）", "nas_encrypted": True,
+                "reason": "ciphered_nas", "message": "NAS 安全头指示加密，内层消息类型未知。"}
     if record.get("rat") == "NR":
         nas = decoder_module("NAS5G", "pycrate_mobile.NAS5G")
         msg, err = nas.parse_NAS5G(payload)
@@ -342,7 +365,8 @@ def decode_names(path, limit):
         key = detail_cache_key(record)
         if key not in NAME_CACHE:
             # Defer ASN.1 imports and full RRC trees until a detail is opened.
-            if record.get("layer") == "RRC" or budget <= 0:
+            if budget <= 0 or (record.get("layer") == "RRC" and
+                               record.get("channel") not in ("DL_DCCH", "UL_DCCH")):
                 continue
             detail, _ = decode_record_cached(record)
             budget -= 1

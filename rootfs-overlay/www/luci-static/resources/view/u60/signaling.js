@@ -310,7 +310,7 @@ return view.extend({
 		var query = String((document.getElementById('u60-sig-filter-query') || {}).value || '').toLowerCase().trim();
 		return (this.lastItems || []).filter(function(r) {
 			if (rat !== 'all' && r.rat !== rat) return false;
-			if (layer !== 'all' && r.layer !== layer) return false;
+			if (layer !== 'all' && r.layer !== layer && !(layer === 'NAS' && (r.name || '').includes('NAS（已加密）'))) return false;
 			if (direction !== 'all' && r.direction !== direction) return false;
 			if (query) {
 				var text = [ r.name, r.rat, r.layer, r.channel, r.direction, r.log_id, r.pci, r.arfcn, r.pdu_id, r.qxdm_ts ].join(' ').toLowerCase();
@@ -381,6 +381,12 @@ return view.extend({
 		var rec = result.record || {};
 		var detail = result.detail || {};
 		this.currentDetailSeq = Number(rec.seq);
+		if (detail.nas_encrypted) {
+			ui.showModal(present(detail.name), [ E('p', {}, [ fmtTime(rec.ts_ms) + ' · ' + present(rec.rat) + ' · ' + present(rec.channel) ]),
+				E('p', {}, [ 'NAS 安全头指示加密，内层消息类型未知。' ]),
+				E('button', { 'class': 'btn', 'click': ui.hideModal }, [ '关闭' ]) ]);
+			return;
+		}
 		var tabs = {}, buttons = {}, rawContents = {}, preNodes = {};
 		var activeTab = 'tree';
 		var searchInput, searchCount;
