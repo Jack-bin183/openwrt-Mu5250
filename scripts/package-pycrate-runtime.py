@@ -26,7 +26,7 @@ def main():
 
     sys.path.insert(0, str(root))
     from pycrate_asn1dir import RRCNR, RRCLTE  # noqa: F401
-    from pycrate_mobile import NAS, NAS5G  # noqa: F401
+    from pycrate_mobile import NASLTE, NAS5G  # noqa: F401
 
     files = set()
     for module in list(sys.modules.values()):

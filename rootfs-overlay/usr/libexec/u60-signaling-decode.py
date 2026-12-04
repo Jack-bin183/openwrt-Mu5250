@@ -12,6 +12,7 @@ import re
 import socket
 import sys
 import time
+from collections import deque
 from contextlib import redirect_stdout
 
 NR_RRC_TYPES = {
@@ -57,6 +58,9 @@ WORKER_IDLE_SEC = 600
 WORKER_STATUS = "/tmp/u60-signaling-decoder-status.json"
 CACHE_LIMIT = 512
 DETAIL_CACHE = {}
+NAME_CACHE = {}  # Small summaries survive eviction of large detail trees.
+NAME_CACHE_LIMIT = 2048
+NAMES_DECODE_BUDGET = 8
 WORKER_STATE = {
     "pid": 0,
     "state": "stopped",
@@ -108,17 +112,7 @@ def rrc_message_name(value):
 def decode_rrc(record):
     rat = record.get("rat")
     channel = record.get("channel")
-    if rat == "NR":
-        from pycrate_asn1dir import RRCNR as module
-        definitions = module.NR_RRC_Definitions
-        candidates = NR_RRC_TYPES.get(channel, [])
-    elif rat == "LTE":
-        from pycrate_asn1dir import RRCLTE as module
-        definitions = module.EUTRA_RRC_Definitions
-        candidates = LTE_RRC_TYPES.get(channel, [])
-    else:
-        candidates = []
-        definitions = None
+    candidates = {"NR": NR_RRC_TYPES, "LTE": LTE_RRC_TYPES}.get(rat, {}).get(channel)
     if not candidates:
         return {
             "decoded": False,
@@ -127,6 +121,10 @@ def decode_rrc(record):
         }
 
     payload = bytes.fromhex(record.get("payload_hex", ""))
+    if rat == "NR":
+        definitions = decoder_module("NR_RRC", "pycrate_asn1dir.RRCNR").NR_RRC_Definitions
+    else:
+        definitions = decoder_module("LTE_RRC", "pycrate_asn1dir.RRCLTE").EUTRA_RRC_Definitions
     errors = []
     for type_name in candidates:
         try:
@@ -182,11 +180,29 @@ def nas_text_tree(text):
 def decode_nas(record):
     payload = bytes.fromhex(record.get("payload_hex", ""))
     if record.get("rat") == "NR":
-        from pycrate_mobile.NAS5G import parse_NAS5G
-        msg, err = parse_NAS5G(payload)
+        nas = decoder_module("NAS5G", "pycrate_mobile.NAS5G")
+        msg, err = nas.parse_NAS5G(payload)
+    elif record.get("rat") == "LTE":
+        nas = decoder_module("NASLTE", "pycrate_mobile.NASLTE")
+        pd = payload[0] & 15 if payload else None
+        direction = record.get("direction")
+        if pd == 2:
+            # ESM uses the high nibble for bearer identity, not EMM security.
+            msg, err = nas.parse_NASLTE_MO(payload, sec_hdr=False)
+        elif pd != 7:
+            msg, err = None, 97
+        elif direction == "downlink":
+            msg, err = nas.parse_NASLTE_MT(payload)
+        else:
+            msg, err = nas.parse_NASLTE_MO(payload)
+            if direction != "uplink":
+                other, other_err = nas.parse_NASLTE_MT(payload)
+                if not err and not other_err and msg.show() != other.show():
+                    return {"decoded": False, "reason": "ambiguous_lte_nas_direction"}
+                if err and not other_err:
+                    msg, err = other, other_err
     else:
-        from pycrate_mobile.NAS import parse_NAS
-        msg, err = parse_NAS(payload)
+        return {"decoded": False, "reason": "unsupported_nas_rat"}
     text = msg.show() if msg is not None else ""
     result = {
         "decoded": bool(msg is not None and not err),
@@ -196,9 +212,25 @@ def decode_nas(record):
         "value": nas_text_tree(text) if text else None,
         "text": text,
     }
-    match = re.search(r"<Type\s*:\s*\d+\s*\(([^)]+)\)>", text)
-    if match:
-        result["name"] = match.group(1)
+    # Only decoded NAS headers carry names. Ignore unrelated nested Type IEs
+    # and leave opaque (e.g. ciphered) payload containers alone.
+    labels = []
+    def header_names(node):
+        children = node.get("children", [])
+        if node["name"] in ("5GMMHeader", "5GSMHeader", "EMMHeader", "ESMHeader"):
+            for field in children:
+                if field["name"] == "Type":
+                    match = re.fullmatch(r"\d+\s*\((.+)\)", field.get("value", ""))
+                    if match:
+                        labels.append(match.group(1))
+        for child in children:
+            header_names(child)
+    if text:
+        header_names(result["value"])
+    if labels:
+        result["name"] = " / ".join(labels)
+        if len(labels) > 1:
+            result.update(outer_name=labels[0], inner_name=labels[-1])
     if not result["decoded"]:
         result["reason"] = "nas_decode_incomplete"
         result["message"] = "NAS 未能完整解码；安全保护或不支持的字段将以原始数据保留。"
@@ -215,7 +247,7 @@ def inferred_nas_direction(record):
         payload = bytes.fromhex(record.get("payload_hex", ""))
     except (TypeError, ValueError):
         return None
-    if len(payload) < 4:
+    if len(payload) < 4 or payload[0] != 0x2E:
         return None
     return NAS_5GSM_DIRECTIONS.get(payload[3])
 
@@ -244,7 +276,8 @@ def update_worker_state(**changes):
 
 def detail_cache_key(record):
     parts = [
-        3,
+        4,
+        record.get("direction"),
         record.get("rat"),
         record.get("layer"),
         record.get("channel"),
@@ -281,6 +314,9 @@ def decode_record_cached(record):
     if direction:
         detail["direction"] = direction
     DETAIL_CACHE[key] = detail
+    NAME_CACHE[key] = (detail.get("name"), detail.get("direction"))
+    if len(NAME_CACHE) > NAME_CACHE_LIMIT:
+        NAME_CACHE.pop(next(iter(NAME_CACHE)))
     while len(DETAIL_CACHE) > CACHE_LIMIT:
         DETAIL_CACHE.pop(next(iter(DETAIL_CACHE)))
     WORKER_STATE["decoded_records"] += 1
@@ -288,7 +324,7 @@ def decode_record_cached(record):
 
 
 def decode_names(path, limit):
-    records = []
+    records = deque(maxlen=limit)
     with open(path, "r", encoding="utf-8") as handle:
         for line in handle:
             if not line.strip():
@@ -301,12 +337,22 @@ def decode_names(path, limit):
                 records.append(record)
     names = {}
     directions = {}
-    for record in records[-limit:]:
-        detail, _ = decode_record_cached(record)
-        if detail.get("name"):
-            names[str(record["seq"])] = detail["name"]
-        if detail.get("direction"):
-            directions[str(record["seq"])] = detail["direction"]
+    budget = NAMES_DECODE_BUDGET
+    for record in reversed(records):
+        key = detail_cache_key(record)
+        if key not in NAME_CACHE:
+            # Defer ASN.1 imports and full RRC trees until a detail is opened.
+            if record.get("layer") == "RRC" or budget <= 0:
+                continue
+            detail, _ = decode_record_cached(record)
+            budget -= 1
+            name, direction = detail.get("name"), detail.get("direction")
+        else:
+            name, direction = NAME_CACHE[key]
+        if name:
+            names[str(record["seq"])] = name
+        if direction:
+            directions[str(record["seq"])] = direction
     return {
         "ok": True,
         "names": names,
@@ -316,20 +362,19 @@ def decode_names(path, limit):
     }
 
 
-def preload_decoder_modules():
-    # NR RRC and 5G NAS are the common path on the current U60 Pro. LTE modules
-    # remain lazy so an NR-only session does not pay their import and RAM cost.
-    for label, module_name in (("NR_RRC", "pycrate_asn1dir.RRCNR"), ("NAS5G", "pycrate_mobile.NAS5G")):
+def decoder_module(label, module_name):
+    if label in WORKER_STATE["loaded"]:
+        return sys.modules[module_name]
+    worker = WORKER_STATE["pid"] != 0
+    if worker:
         update_worker_state(state="loading", loading=label)
-        try:
-            with redirect_stdout(sys.stderr):
-                importlib.import_module(module_name)
-            update_worker_state(loaded=WORKER_STATE["loaded"] + [label])
-        except Exception as exc:
-            error = "%s: %s" % (type(exc).__name__, exc)
-            print("preload %s failed: %s" % (label, error), file=sys.stderr)
-            update_worker_state(last_error=error)
-    update_worker_state(state="ready", loading=None)
+    try:
+        module = importlib.import_module(module_name)
+        WORKER_STATE["loaded"].append(label)
+        return module
+    finally:
+        if worker:
+            update_worker_state(state="ready", loading=None)
 
 
 def worker_response(command):
@@ -368,7 +413,7 @@ def worker_main():
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind((WORKER_HOST, WORKER_PORT))
         server.listen(8)
-        preload_decoder_modules()
+        update_worker_state(state="ready", loading=None)
         server.settimeout(1.0)
         last_active = time.monotonic()
         while time.monotonic() - last_active < WORKER_IDLE_SEC:

@@ -676,17 +676,20 @@ function sig_state() {
 }
 
 function sig_read_record(sequence) {
-	let raw = fs.readfile(SIG_JSONL);
-	if (!raw) return null;
-	for (let ln in split(raw, /\r?\n/)) {
-		ln = trim(ln);
-		if (!length(ln) || substr(ln, 0, 1) != '{') continue;
+	let file = fs.open(SIG_JSONL, 'r');
+	if (!file) return null;
+	let rec = null, ln;
+	while ((ln = file.read('line'))) {
 		try {
-			let rec = json(ln);
-			if (rec && int(rec.seq || -1) == sequence) return rec;
+			let candidate = json(ln);
+			if (candidate && int(candidate.seq || -1) == sequence) {
+				rec = candidate;
+				break;
+			}
 		} catch (e) {}
 	}
-	return null;
+	file.close();
+	return rec;
 }
 
 let cmd = ARGV[0] || 'status';

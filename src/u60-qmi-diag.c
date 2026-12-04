@@ -486,6 +486,22 @@ static int zte_arm_zlog_switch_cli(qmi_client_type cli, qmi_client_send_msg_sync
     return zte_arm_zlog_ids_cli(cli, fn_send, ids, 2);
 }
 
+#define SIG_CAPTURE_LOCK "/tmp/u60-signaling.lock"
+
+static int zte_arm_ambr_if_idle(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send) {
+    /* The capture's mask already includes both AMBR IDs. An independent
+     * AMBR refresh must not replace it while the capture holds this lock. */
+    int fd = open(SIG_CAPTURE_LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    int rc;
+    if (flock(fd, LOCK_SH | LOCK_NB) == 0)
+        rc = zte_arm_zlog_switch_cli(cli, fn_send);
+    else
+        rc = errno == EWOULDBLOCK ? 0 : -1;
+    close(fd);
+    return rc;
+}
+
 static int cmd_arm_ambr(void) {
     void *cci = NULL, *svc = NULL;
     qmi_client_type notif = NULL, cli = NULL;
@@ -498,7 +514,7 @@ static int cmd_arm_ambr(void) {
         printf("{\"ok\":false,\"error\":\"%s\"}\n", err);
         return 1;
     }
-    int r = zte_arm_zlog_switch_cli(cli, fn_send);
+    int r = zte_arm_ambr_if_idle(cli, fn_send);
     fn_rel(cli);
     if (notif) fn_rel(notif);
     printf("{\"ok\":%s}\n", r == 0 ? "true" : "false");
@@ -595,7 +611,7 @@ static int cmd_ambr(void) {
 
         /* Always ensure zlog switch stays armed if MPSS had nothing buffered yet */
         if (!any_blob)
-            zte_arm_zlog_switch_cli(cli, fn_send);
+            zte_arm_ambr_if_idle(cli, fn_send);
 
         fn_rel(cli);
         if (notif) fn_rel(notif);
@@ -3561,10 +3577,11 @@ static void sig_parse_rrc(const SigSource *src, const uint8_t *raw, size_t raw_l
     if (!p->channel) {
         p->channel = "UNKNOWN";
         p->name = "RRC OTA (unsupported PDU/version)";
+        p->direction = "unknown";
     } else {
         p->name = sig_rrc_name(p->rat, p->channel);
+        p->direction = sig_channel_uplink(p->channel) ? "uplink" : "downlink";
     }
-    p->direction = sig_channel_uplink(p->channel) ? "uplink" : "downlink";
     if (p->segment_id >= 1 && p->segment_id <= 6) {
         if (sig_store_segment(assembler, p)) p->emit = false;
     } else if (p->segment_id == 7) {
@@ -3617,7 +3634,7 @@ static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_l
     p->payload_len = blen - off;
     if (strcmp(src->layer, "5GSM") == 0) {
         /* 5GSM: EPD, PDU session identity, PTI, then message type. */
-        if (p->payload_len < 4) return;
+        if (p->payload_len < 4 || p->payload[0] != 0x2e) return;
         uint8_t mt = p->payload[3];
         p->pdu_id = mt;
         switch (mt) {
@@ -3645,12 +3662,14 @@ static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_l
         }
         return;
     }
-    if (p->payload_len < 3) return;
     if (strcmp(src->layer, "5GMM") == 0) {
-        if ((p->payload[0] >> 4) != 0) {
+        /* TS 24.501: 0x7e is the EPD; security header type is in octet 2. */
+        if (p->payload_len < 2 || p->payload[0] != 0x7e) return;
+        if ((p->payload[1] & 0x0f) != 0) {
             p->name = "Security protected 5GS NAS message";
             return;
         }
+        if (p->payload_len < 3) return;
         uint8_t mt = p->payload[2];
         p->pdu_id = mt;
         switch (mt) {
@@ -3686,15 +3705,29 @@ static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_l
             default: p->name = "5GMM message"; break;
         }
     } else if (strcmp(src->layer, "EMM") == 0) {
+        if (p->payload_len < 1 || (p->payload[0] & 0x0f) != 7) return;
+        if ((p->payload[0] >> 4) == 12) {
+            /* TS 24.301: the short SERVICE REQUEST has no message-type octet. */
+            if (p->payload_len >= 4) p->name = "Service request";
+            return;
+        }
         if ((p->payload[0] >> 4) != 0) {
             p->name = "Security protected EMM NAS message";
             return;
         }
+        if (p->payload_len < 2) return;
         p->pdu_id = p->payload[1];
-        p->name = "EMM message";
+        switch (p->pdu_id) {
+            case 0x41: p->name = "Attach request"; break;
+            case 0x45: p->name = "Detach request"; break;
+            case 0x48: p->name = "Tracking area update request"; break;
+            case 0x4c: p->name = "Extended service request"; break;
+            default: p->name = "EMM message"; break;
+        }
     } else {
+        if (p->payload_len < 3 || (p->payload[0] & 0x0f) != 2) return;
         p->pdu_id = p->payload[2];
-        p->name = "ESM message";
+        p->name = p->pdu_id == 0xd0 ? "PDN connectivity request" : "ESM message";
     }
 }
 
@@ -3742,8 +3775,7 @@ static int sig_fetch_zlog(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_se
 
 static SigSource *sig_actual_source(SigSource *sources, size_t nsrc, uint16_t log_id, uint8_t log_type) {
     /* ZTE logtype=0 reads the latest global record and can ignore the requested ID.
-     * Route by the ID embedded in the returned record, not by the request. B800
-     * logtypes 1/2 are separate AMBR/NAS cache slots and need independent dedup. */
+     * Only the known typed cache slots have a nonzero effective type. */
     uint8_t effective_type = log_id == 0xB800 ? log_type : 0;
     for (size_t i = 0; i < nsrc; i++) {
         if (sources[i].log_id == log_id && sources[i].log_type == effective_type)
@@ -3771,7 +3803,7 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
     if (duration_sec > 86400) duration_sec = 86400;
     if (max_records <= 0 || max_records > 20000) max_records = SIG_DEFAULT_LIMIT;
 
-    int lock_fd = open("/tmp/u60-signaling.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int lock_fd = open(SIG_CAPTURE_LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
         if (lock_fd >= 0) close(lock_fd);
         printf("{\"ok\":false,\"error\":\"signaling_capture_already_running\"}\n");
@@ -3785,6 +3817,7 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
         { 0xB80B, 0, "NR",  "5GMM", "uplink",   0, {0} },
         { 0xB80A, 0, "NR",  "5GMM", "downlink", 0, {0} },
         { 0xB801, 0, "NR",  "5GSM", "uplink",   0, {0} },
+        { 0xB800, 0, "NR",  "5GSM", "unknown",  0, {0} },
         { 0xB800, 1, "NR",  "5GSM", "unknown",  0, {0} },
         { 0xB800, 2, "NR",  "5GSM", "unknown",  0, {0} },
         { 0xB0ED, 0, "LTE", "EMM",  "uplink",   0, {0} },
@@ -3868,6 +3901,7 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
             last_rearm = now_mono;
         }
 
+        bool fresh = false;
         for (size_t i = 0; i < nsrc && !g_stop; i++) {
             uint8_t resp[0x40c];
             int fetched = sig_fetch_zlog(cli, fn_send, sources[i].log_id, sources[i].log_type, resp);
@@ -3880,6 +3914,7 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
             if (!src) continue; /* Do not mislabel a log unknown to this capture build. */
             if (src->last_len == rlen && memcmp(src->last_data, raw, rlen) == 0) continue;
             sig_prime_source(src, raw, rlen);
+            fresh = true;
             raw_bytes += rlen;
 
             SigParsed p;
@@ -3926,7 +3961,7 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
             sig_write_status(status_json, true, started, duration_sec, count, fragments, errors, raw_bytes, "running");
             last_status = monotonic_ms();
         }
-        usleep(50000);
+        if (!g_stop) usleep(fresh ? 5000 : 50000);
     }
     if (g_stop && strcmp(reason, "record_limit") != 0) reason = "stopped";
     fclose(out);

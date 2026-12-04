@@ -288,13 +288,13 @@ return view.extend({
 				decoderText = '未检测到 Python/pycrate；原始 JSON 与 HEX 仍可使用';
 			} else if (st.decoder_warm) {
 				decoderClass += ' ready';
-				decoderText = '高速解码已就绪  ·  缓存 ' + Number(st.decoder_cache_entries || 0) + ' 条  ·  命中 ' + Number(st.decoder_cache_hits || 0) + ' 次';
+				decoderText = '解码服务已就绪  ·  缓存 ' + Number(st.decoder_cache_entries || 0) + ' 条  ·  命中 ' + Number(st.decoder_cache_hits || 0) + ' 次';
 			} else if (st.decoder_state === 'error') {
 				decoderClass += ' warning';
 				decoderText = '常驻解码未就绪；将自动使用兼容解码模式';
 			} else if (st.decoder_state === 'starting' || st.decoder_state === 'loading') {
 				decoderClass += ' loading';
-				decoderText = '正在后台预热 NR RRC / 5G NAS；打开详情会自动等待或唤醒';
+				decoderText = '正在加载所需协议模块，首次解码可能需要数秒';
 			} else {
 				decoderText = '解码器待唤醒；首次打开详情可能需要数秒';
 			}
