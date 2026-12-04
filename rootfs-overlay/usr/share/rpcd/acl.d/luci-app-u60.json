@@ -6,6 +6,8 @@
 				"/tmp/u60-state.json": [ "read" ],
 				"/tmp/u60-voice-state.json": [ "read" ],
 				"/tmp/u60-neighbors.json": [ "read" ],
+				"/tmp/u60-signaling.jsonl": [ "read" ],
+				"/tmp/u60-signaling-status.json": [ "read" ],
 				"/tmp/u60-wifi-qr.txt": [ "read" ],
 				"/proc/stat": [ "read" ],
 				"/proc/meminfo": [ "read" ],

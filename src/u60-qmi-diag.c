@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -457,23 +458,32 @@ static bool parse_lte_esm_blob(const uint8_t *p, int len, AmbrInfo *out) {
     return true;
 }
 
-static int zte_arm_zlog_switch_cli(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send) {
+static int zte_arm_zlog_ids_cli(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send,
+                                const uint16_t *ids, size_t count) {
+    if (!ids || count == 0 || count > 64) return -1;
     uint8_t req[0x408];
     uint8_t resp[0x40c];
     memset(req, 0, sizeof(req));
     memset(resp, 0, sizeof(resp));
-    /* Exact layout from zte_topsw_data 0x26ffc..0x25588:
-     * subcmd = 0x12, buflen = 0x400, data = { count=2, 0xB800 (5G NAS), 0xB0E2 (LTE ESM) } */
+    /* Exact layout from zte_topsw_data: subcmd 0x12, buflen 0x400,
+     * byte 8 is the log count, followed by unaligned uint16 LE log IDs. */
     uint32_t subcmd = 0x12;
     uint32_t buflen = 0x400;
-    uint8_t sw[5] = { 0x02, 0x00, 0xB8, 0xE2, 0xB0 };
     memcpy(req + 0, &subcmd, 4);
     memcpy(req + 4, &buflen, 4);
-    memcpy(req + 8, sw, 5);
+    req[8] = (uint8_t)count;
+    for (size_t i = 0; i < count; i++)
+        memcpy(req + 9 + i * 2, &ids[i], 2);
     int rc = fn_send(cli, 0x000D, req, 0x408, resp, 0x40c, 4000);
     uint16_t qres = 0;
     memcpy(&qres, resp + 0x404, 2);
     return (rc == 0 && qres == 0) ? 0 : -1;
+}
+
+static int zte_arm_zlog_switch_cli(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send) {
+    /* Preserve the stock AMBR sources whenever a signalling capture is not active. */
+    const uint16_t ids[2] = { 0xB800, 0xB0E2 };
+    return zte_arm_zlog_ids_cli(cli, fn_send, ids, 2);
 }
 
 static int cmd_arm_ambr(void) {
@@ -3324,6 +3334,612 @@ static int cmd_stream_neighbors(const char *out_json, const char *active_file, i
     return 0;
 }
 
+/* -------------------- 7b. 4G/5G RRC & NAS signalling capture via ZTE zlog -------------------- */
+#define SIG_ZLOG_MAX      0x3f8
+#define SIG_JOIN_MAX      (SIG_ZLOG_MAX * 7)
+#define SIG_DEFAULT_LIMIT 2000
+
+typedef struct {
+    uint16_t log_id;
+    uint8_t log_type;
+    const char *rat;
+    const char *layer;
+    const char *direction;
+    size_t last_len;
+    uint8_t last_data[SIG_ZLOG_MAX];
+} SigSource;
+
+typedef struct {
+    uint8_t parts[6][SIG_ZLOG_MAX];
+    size_t part_len[6];
+    uint8_t joined[SIG_JOIN_MAX];
+} SigAssembler;
+
+typedef struct {
+    const char *rat;
+    const char *layer;
+    const char *direction;
+    const char *channel;
+    const char *name;
+    const uint8_t *payload;
+    size_t payload_len;
+    uint32_t version;
+    uint32_t arfcn;
+    uint32_t pci;
+    uint32_t pdu_id;
+    int segment_id;
+    bool emit;
+} SigParsed;
+
+static uint16_t sig_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static void sig_hex_json(FILE *fp, const uint8_t *p, size_t n) {
+    static const char hex[] = "0123456789abcdef";
+    fputc('"', fp);
+    for (size_t i = 0; i < n; i++) {
+        fputc(hex[p[i] >> 4], fp);
+        fputc(hex[p[i] & 0x0f], fp);
+    }
+    fputc('"', fp);
+}
+
+static const char *sig_nr_channel(uint32_t ver, uint32_t pdu) {
+    bool modern = (ver == 0x14 || ver == 0x17 || ver == 0x18 || ver == 0x1a || ver == 0x1c);
+    if (pdu == 1) return "BCCH_BCH";
+    if (pdu == 2) return "BCCH_DL_SCH";
+    if (pdu == 3) return "DL_CCCH";
+    if (pdu == 4) return "DL_DCCH";
+    if (modern && pdu == 5) return "MCCH";
+    if ((!modern && pdu == 5) || (modern && pdu == 6)) return "PCCH";
+    if ((!modern && pdu == 6) || (modern && pdu == 7)) return "UL_CCCH";
+    if ((!modern && pdu == 7) || (modern && pdu == 8)) return "UL_CCCH1";
+    if ((!modern && pdu == 8) || (modern && (pdu == 9 || (ver == 0x1c && pdu == 10)))) return "UL_DCCH";
+    if ((ver == 0x14 || ver == 0x17 || ver == 0x18) && pdu == 10) return "RRC_RECONF";
+    if ((ver == 0x14 || ver == 0x17 || ver == 0x18) && pdu == 11) return "RRC_RECONF_COMPLETE";
+    if ((ver == 0x1a || ver == 0x1c) && pdu == 11) return "RRC_RECONF";
+    if ((ver == 0x1a || ver == 0x1c) && pdu == 12) return "RRC_RECONF_COMPLETE";
+    if (!modern && pdu == 9) return "RRC_RECONF";
+    if (!modern && pdu == 10) return "RRC_RECONF_COMPLETE";
+    if (pdu == 36) return "RADIO_BEARER_CONFIG";
+    return NULL;
+}
+
+static const char *sig_lte_channel(uint32_t ver, uint32_t pdu) {
+    if (ver == 9 || ver == 12) {
+        static const char *const m[] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+            "BCCH_BCH", "BCCH_DL_SCH", "MCCH", "PCCH", "DL_CCCH", "DL_DCCH", "UL_CCCH", "UL_DCCH" };
+        return pdu < sizeof(m) / sizeof(m[0]) ? m[pdu] : NULL;
+    }
+    if (ver == 19 || ver == 26 || ver == 27 || ver == 29 || ver == 30 || ver == 31) {
+        switch (pdu) {
+            case 1: return "BCCH_BCH"; case 3: return "BCCH_DL_SCH";
+            case 6: return "MCCH"; case 7: return "PCCH";
+            case 8: return "DL_CCCH"; case 9: return "DL_DCCH";
+            case 10: return "UL_CCCH"; case 11: return "UL_DCCH";
+            case 45: return "BCCH_BCH_NB"; case 46: return "BCCH_DL_SCH_NB";
+            case 47: return "PCCH_NB"; case 48: return "DL_CCCH_NB";
+            case 49: return "DL_DCCH_NB"; case 50: return "UL_CCCH_NB";
+            case 52: return "UL_DCCH_NB";
+        }
+        return NULL;
+    }
+    if (ver == 14 || ver == 15 || ver == 16 || ver == 20 || ver == 24 || ver == 25) {
+        switch (pdu) {
+            case 1: return "BCCH_BCH"; case 2: return "BCCH_DL_SCH";
+            case 4: return "MCCH"; case 5: return "PCCH";
+            case 6: return "DL_CCCH"; case 7: return "DL_DCCH";
+            case 8: return "UL_CCCH"; case 9: return "UL_DCCH";
+        }
+        if (ver == 20 || ver == 24 || ver == 25) {
+            switch (pdu) {
+                case 54: return "BCCH_BCH_NB"; case 55: return "BCCH_DL_SCH_NB";
+                case 56: return "PCCH_NB"; case 57: return "DL_CCCH_NB";
+                case 58: return "DL_DCCH_NB"; case 59: return "UL_CCCH_NB";
+                case 61: return "UL_DCCH_NB";
+            }
+        }
+        return NULL;
+    }
+    if (ver == 2 || ver == 3 || ver == 4 || ver == 6 || ver == 7 || ver == 8 || ver == 13 || ver == 22) {
+        static const char *const m[] = { NULL, "BCCH_BCH", "BCCH_DL_SCH", "MCCH", "PCCH",
+            "DL_CCCH", "DL_DCCH", "UL_CCCH", "UL_DCCH" };
+        return pdu < sizeof(m) / sizeof(m[0]) ? m[pdu] : NULL;
+    }
+    return NULL;
+}
+
+static const char *sig_rrc_name(const char *rat, const char *channel) {
+    if (!channel) return "RRC OTA";
+    if (strstr(channel, "PCCH")) return "paging";
+    if (strstr(channel, "BCCH_BCH")) return strcmp(rat, "NR") == 0 ? "masterInformationBlock" : "mib";
+    if (strstr(channel, "BCCH_DL_SCH")) return "systemInformation";
+    if (strcmp(channel, "RRC_RECONF") == 0) return "rrcReconfiguration";
+    if (strcmp(channel, "RRC_RECONF_COMPLETE") == 0) return "rrcReconfigurationComplete";
+    if (strcmp(channel, "RADIO_BEARER_CONFIG") == 0) return "nr-RadioBearerConfig";
+    return channel;
+}
+
+static bool sig_channel_uplink(const char *channel) {
+    return channel && (strncmp(channel, "UL_", 3) == 0 || strcmp(channel, "RRC_RECONF_COMPLETE") == 0);
+}
+
+static bool sig_store_segment(SigAssembler *a, const SigParsed *p) {
+    if (p->segment_id < 1 || p->segment_id > 6 || p->payload_len > SIG_ZLOG_MAX) return false;
+    memcpy(a->parts[p->segment_id - 1], p->payload, p->payload_len);
+    a->part_len[p->segment_id - 1] = p->payload_len;
+    return true;
+}
+
+static void sig_join_segments(SigAssembler *a, SigParsed *p) {
+    size_t total = p->payload_len;
+    for (int i = 0; i < 6; i++) total += a->part_len[i];
+    if (total <= SIG_JOIN_MAX) {
+        size_t pos = 0;
+        for (int i = 0; i < 6; i++) {
+            if (!a->part_len[i]) continue;
+            memcpy(a->joined + pos, a->parts[i], a->part_len[i]);
+            pos += a->part_len[i];
+        }
+        memcpy(a->joined + pos, p->payload, p->payload_len);
+        p->payload = a->joined;
+        p->payload_len = total;
+    }
+    memset(a->part_len, 0, sizeof(a->part_len));
+}
+
+static void sig_parse_rrc(const SigSource *src, const uint8_t *raw, size_t raw_len,
+                          SigAssembler *assembler, SigParsed *p) {
+    p->rat = src->rat;
+    p->layer = "RRC";
+    p->payload = raw;
+    p->payload_len = raw_len;
+    p->channel = "RAW";
+    p->name = "RRC OTA (raw)";
+    p->segment_id = -1;
+    if (raw_len < 16) return;
+    const uint8_t *b = raw + 12;
+    size_t blen = raw_len - 12;
+    size_t off = 0;
+
+    if (src->log_id == 0xB821) {
+        if (blen < 4) return;
+        p->version = get_le32(b);
+        if (p->version == 0x09) off = 24;
+        else if (p->version == 0x0c || p->version == 0x0e) off = 23;
+        else if (p->version == 0x11) off = 31;
+        else if (p->version == 0x13 || p->version == 0x14 || p->version == 0x19) off = 32;
+        else if (p->version == 0x17 || p->version == 0x18 || p->version == 0x1a || p->version == 0x1c) off = 35;
+        else return;
+        if (blen < off) return;
+        p->pci = sig_le16(b + 7);
+        if (p->version >= 0x11) {
+            p->arfcn = get_le32(b + 17);
+            p->pdu_id = b[24];
+        } else if (p->version == 0x0c || p->version == 0x0e) {
+            p->arfcn = get_le32(b + 9);
+            p->pdu_id = b[16];
+        } else {
+            p->arfcn = get_le32(b + 9);
+            p->pdu_id = b[15];
+        }
+        size_t len_off = (p->version >= 0x11) ? 29 : ((p->version == 0x0c || p->version == 0x0e) ? 21 : 20);
+        uint16_t declared = sig_le16(b + len_off);
+        p->segment_id = (off == 35) ? b[34] : 0;
+        p->payload = b + off;
+        p->payload_len = blen - off;
+        if (declared <= p->payload_len) p->payload_len = declared;
+        p->channel = sig_nr_channel(p->version, p->pdu_id);
+    } else {
+        p->version = b[0];
+        if (p->version >= 30) off = 24;
+        else if (p->version >= 25) off = 21;
+        else if (p->version >= 8) off = 19;
+        else if (p->version >= 5) off = 17;
+        else off = 13;
+        if (blen < off) return;
+        if (p->version >= 25) {
+            p->pci = sig_le16(b + 6);
+            p->arfcn = get_le32(b + 8);
+            p->pdu_id = b[14];
+            p->segment_id = p->version >= 30 ? b[23] : 0;
+        } else {
+            p->pci = sig_le16(b + 4);
+            p->arfcn = p->version >= 8 ? get_le32(b + 6) : sig_le16(b + 6);
+            p->pdu_id = p->version >= 8 ? b[12] : b[10];
+            p->segment_id = 0;
+        }
+        size_t len_off = p->version >= 25 ? 19 : (p->version >= 8 ? 17 : (p->version >= 5 ? 15 : 11));
+        uint16_t declared = sig_le16(b + len_off);
+        p->payload = b + off;
+        p->payload_len = blen - off;
+        if (declared <= p->payload_len) p->payload_len = declared;
+        p->channel = sig_lte_channel(p->version, p->pdu_id);
+    }
+
+    if (!p->channel) {
+        p->channel = "UNKNOWN";
+        p->name = "RRC OTA (unsupported PDU/version)";
+    } else {
+        p->name = sig_rrc_name(p->rat, p->channel);
+    }
+    p->direction = sig_channel_uplink(p->channel) ? "uplink" : "downlink";
+    if (p->segment_id >= 1 && p->segment_id <= 6) {
+        if (sig_store_segment(assembler, p)) p->emit = false;
+    } else if (p->segment_id == 7) {
+        sig_join_segments(assembler, p);
+    }
+}
+
+static const char *sig_5gsm_direction(uint8_t mt) {
+    /* 3GPP TS 24.501 Table 9.7.2: use the message type only when the
+     * vendor log source does not provide a direction (notably B800). */
+    switch (mt) {
+        case 0xc1: /* PDU session establishment request */
+        case 0xc6: /* PDU session authentication complete */
+        case 0xc9: /* PDU session modification request */
+        case 0xcc: /* PDU session modification complete */
+        case 0xcd: /* PDU session modification command reject */
+        case 0xd1: /* PDU session release request */
+        case 0xd4: /* PDU session release complete */
+            return "uplink";
+        case 0xc2: /* PDU session establishment accept */
+        case 0xc3: /* PDU session establishment reject */
+        case 0xc5: /* PDU session authentication command */
+        case 0xc7: /* PDU session authentication result */
+        case 0xca: /* PDU session modification reject */
+        case 0xcb: /* PDU session modification command */
+        case 0xd2: /* PDU session release reject */
+        case 0xd3: /* PDU session release command */
+            return "downlink";
+        default: /* 5GSM status and unknown messages remain source-directed. */
+            return NULL;
+    }
+}
+
+static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_len, SigParsed *p) {
+    p->rat = src->rat;
+    p->layer = "NAS";
+    p->direction = src->direction;
+    p->channel = src->layer;
+    p->name = src->layer;
+    p->payload = raw;
+    p->payload_len = raw_len;
+    p->segment_id = -1;
+    if (raw_len < 16) return;
+    const uint8_t *b = raw + 12;
+    size_t blen = raw_len - 12;
+    size_t off = strcmp(src->rat, "NR") == 0 ? 7 : 4;
+    if (blen < off) return;
+    p->version = strcmp(src->rat, "NR") == 0 ? get_le32(b) : b[0];
+    p->payload = b + off;
+    p->payload_len = blen - off;
+    if (strcmp(src->layer, "5GSM") == 0) {
+        /* 5GSM: EPD, PDU session identity, PTI, then message type. */
+        if (p->payload_len < 4) return;
+        uint8_t mt = p->payload[3];
+        p->pdu_id = mt;
+        switch (mt) {
+            case 0xc1: p->name = "PDU session establishment request"; break;
+            case 0xc2: p->name = "PDU session establishment accept"; break;
+            case 0xc3: p->name = "PDU session establishment reject"; break;
+            case 0xc5: p->name = "PDU session authentication command"; break;
+            case 0xc6: p->name = "PDU session authentication complete"; break;
+            case 0xc7: p->name = "PDU session authentication result"; break;
+            case 0xc9: p->name = "PDU session modification request"; break;
+            case 0xca: p->name = "PDU session modification reject"; break;
+            case 0xcb: p->name = "PDU session modification command"; break;
+            case 0xcc: p->name = "PDU session modification complete"; break;
+            case 0xcd: p->name = "PDU session modification command reject"; break;
+            case 0xd1: p->name = "PDU session release request"; break;
+            case 0xd2: p->name = "PDU session release reject"; break;
+            case 0xd3: p->name = "PDU session release command"; break;
+            case 0xd4: p->name = "PDU session release complete"; break;
+            case 0xd6: p->name = "5GSM status"; break;
+            default: p->name = "5GSM message"; break;
+        }
+        if (strcmp(p->direction, "unknown") == 0) {
+            const char *direction = sig_5gsm_direction(mt);
+            if (direction) p->direction = direction;
+        }
+        return;
+    }
+    if (p->payload_len < 3) return;
+    if (strcmp(src->layer, "5GMM") == 0) {
+        if ((p->payload[0] >> 4) != 0) {
+            p->name = "Security protected 5GS NAS message";
+            return;
+        }
+        uint8_t mt = p->payload[2];
+        p->pdu_id = mt;
+        switch (mt) {
+            case 0x41: p->name = "Registration request"; break;
+            case 0x42: p->name = "Registration accept"; break;
+            case 0x43: p->name = "Registration complete"; break;
+            case 0x44: p->name = "Registration reject"; break;
+            case 0x45: p->name = "Deregistration request from UE"; break;
+            case 0x46: p->name = "Deregistration accept to UE"; break;
+            case 0x47: p->name = "Deregistration request to UE"; break;
+            case 0x48: p->name = "Deregistration accept from UE"; break;
+            case 0x4c: p->name = "Service request"; break;
+            case 0x4d: p->name = "Service reject"; break;
+            case 0x4e: p->name = "Service accept"; break;
+            case 0x4f: p->name = "Control plane service request"; break;
+            case 0x54: p->name = "Configuration update command"; break;
+            case 0x55: p->name = "Configuration update complete"; break;
+            case 0x56: p->name = "Authentication request"; break;
+            case 0x57: p->name = "Authentication response"; break;
+            case 0x58: p->name = "Authentication reject"; break;
+            case 0x59: p->name = "Authentication failure"; break;
+            case 0x5a: p->name = "Authentication result"; break;
+            case 0x5b: p->name = "Identity request"; break;
+            case 0x5c: p->name = "Identity response"; break;
+            case 0x5d: p->name = "Security mode command"; break;
+            case 0x5e: p->name = "Security mode complete"; break;
+            case 0x5f: p->name = "Security mode reject"; break;
+            case 0x64: p->name = "5GMM status"; break;
+            case 0x65: p->name = "Notification"; break;
+            case 0x66: p->name = "Notification response"; break;
+            case 0x67: p->name = "UL NAS transport"; break;
+            case 0x68: p->name = "DL NAS transport"; break;
+            default: p->name = "5GMM message"; break;
+        }
+    } else if (strcmp(src->layer, "EMM") == 0) {
+        if ((p->payload[0] >> 4) != 0) {
+            p->name = "Security protected EMM NAS message";
+            return;
+        }
+        p->pdu_id = p->payload[1];
+        p->name = "EMM message";
+    } else {
+        p->pdu_id = p->payload[2];
+        p->name = "ESM message";
+    }
+}
+
+static void sig_write_status(const char *path, bool running, time_t started, int duration,
+                             unsigned count, unsigned fragments, unsigned errors,
+                             unsigned long long raw_bytes, const char *reason) {
+    char tmp[280];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *fp = fopen(tmp, "w");
+    if (!fp) return;
+    time_t now = time(NULL);
+    long elapsed = started > 0 ? (long)(now - started) : 0;
+    if (elapsed < 0) elapsed = 0;
+    long remaining = duration > 0 ? (long)duration - elapsed : 0;
+    if (remaining < 0) remaining = 0;
+    fprintf(fp, "{\"ok\":true,\"running\":%s,\"pid\":%d,\"started_ts\":%lld,"
+                "\"updated_ts\":%lld,\"duration_sec\":%d,\"remaining_sec\":%ld,"
+                "\"count\":%u,\"fragments\":%u,\"errors\":%u,\"raw_bytes\":%llu,\"reason\":",
+            running ? "true" : "false", (int)getpid(), (long long)started, (long long)now,
+            duration, remaining, count, fragments, errors, raw_bytes);
+    json_escape_str(fp, reason ? reason : "");
+    fprintf(fp, "}\n");
+    fclose(fp);
+    rename(tmp, path);
+}
+
+static int sig_fetch_zlog(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send,
+                          uint16_t log_id, uint8_t log_type, uint8_t *resp) {
+    uint8_t req[0x408];
+    memset(req, 0, sizeof(req));
+    memset(resp, 0, 0x40c);
+    uint32_t subcmd = 0x13, buflen = 0x400, rlen = 0;
+    memcpy(req + 0, &subcmd, 4);
+    memcpy(req + 4, &buflen, 4);
+    memcpy(req + 8, &log_id, 2);
+    req[10] = log_type;
+    int rc = fn_send(cli, 0x000D, req, sizeof(req), resp, 0x40c, 1000);
+    uint16_t qres = 0;
+    memcpy(&qres, resp + 0x404, 2);
+    memcpy(&rlen, resp + 4, 4);
+    if (rc != 0 || (qres == 0 && rlen > SIG_ZLOG_MAX)) return -1;
+    if (qres != 0 || rlen == 0) return 0;
+    return (int)rlen;
+}
+
+static SigSource *sig_actual_source(SigSource *sources, size_t nsrc, uint16_t log_id, uint8_t log_type) {
+    /* ZTE logtype=0 reads the latest global record and can ignore the requested ID.
+     * Route by the ID embedded in the returned record, not by the request. B800
+     * logtypes 1/2 are separate AMBR/NAS cache slots and need independent dedup. */
+    uint8_t effective_type = log_id == 0xB800 ? log_type : 0;
+    for (size_t i = 0; i < nsrc; i++) {
+        if (sources[i].log_id == log_id && sources[i].log_type == effective_type)
+            return &sources[i];
+    }
+    return NULL;
+}
+
+static void sig_prime_source(SigSource *src, const uint8_t *raw, size_t raw_len) {
+    if (!src || !raw || raw_len == 0 || raw_len > SIG_ZLOG_MAX) return;
+    memcpy(src->last_data, raw, raw_len);
+    src->last_len = raw_len;
+}
+
+static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
+                                int duration_sec, int max_records) {
+    signal(SIGHUP, SIG_IGN);
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+    setsid();
+    for (int fd = 3; fd < 64; fd++) close(fd);
+    g_stop = 0;
+    if (duration_sec < 0) duration_sec = 0;
+    if (duration_sec > 86400) duration_sec = 86400;
+    if (max_records <= 0 || max_records > 20000) max_records = SIG_DEFAULT_LIMIT;
+
+    int lock_fd = open("/tmp/u60-signaling.lock", O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        if (lock_fd >= 0) close(lock_fd);
+        printf("{\"ok\":false,\"error\":\"signaling_capture_already_running\"}\n");
+        return 1;
+    }
+
+    /* Poll latency-sensitive NAS sources before RRC. This is a best-effort
+     * mitigation only: the vendor 0x13 API exposes latest-cache slots rather
+     * than a proven lossless queue, so ordering cannot guarantee completeness. */
+    static SigSource sources[] = {
+        { 0xB80B, 0, "NR",  "5GMM", "uplink",   0, {0} },
+        { 0xB80A, 0, "NR",  "5GMM", "downlink", 0, {0} },
+        { 0xB801, 0, "NR",  "5GSM", "uplink",   0, {0} },
+        { 0xB800, 1, "NR",  "5GSM", "unknown",  0, {0} },
+        { 0xB800, 2, "NR",  "5GSM", "unknown",  0, {0} },
+        { 0xB0ED, 0, "LTE", "EMM",  "uplink",   0, {0} },
+        { 0xB0EC, 0, "LTE", "EMM",  "downlink", 0, {0} },
+        { 0xB0E3, 0, "LTE", "ESM",  "uplink",   0, {0} },
+        { 0xB0E2, 0, "LTE", "ESM",  "downlink", 0, {0} },
+        { 0xB821, 0, "NR",  "RRC",  "unknown",   0, {0} },
+        { 0xB0C0, 0, "LTE", "RRC",  "unknown",   0, {0} }
+    };
+    const size_t nsrc = sizeof(sources) / sizeof(sources[0]);
+    uint16_t arm_ids[16];
+    size_t arm_count = 0;
+    for (size_t i = 0; i < nsrc; i++) {
+        bool seen = false;
+        for (size_t j = 0; j < arm_count; j++) if (arm_ids[j] == sources[i].log_id) seen = true;
+        if (!seen && arm_count < sizeof(arm_ids) / sizeof(arm_ids[0])) arm_ids[arm_count++] = sources[i].log_id;
+    }
+
+    void *cci = NULL, *svc = NULL;
+    qmi_client_type notif = NULL, cli = NULL;
+    qmi_client_send_msg_sync_fn fn_send = NULL;
+    qmi_client_release_fn fn_rel = NULL;
+    char err[256] = {0};
+    time_t started = time(NULL);
+    if (open_qmi_service("libzteqmi.so", "zte_qmi_get_service_object_internal_v01",
+                         1, 3, 5, &cci, &svc, &notif, &cli, &fn_send, &fn_rel,
+                         err, sizeof(err)) != 0) {
+        sig_write_status(status_json, false, started, duration_sec, 0, 0, 1, 0, err);
+        close(lock_fd);
+        printf("{\"ok\":false,\"error\":\"%s\"}\n", err);
+        return 1;
+    }
+    if (zte_arm_zlog_ids_cli(cli, fn_send, arm_ids, arm_count) != 0) {
+        sig_write_status(status_json, false, started, duration_sec, 0, 0, 1, 0, "zlog_arm_failed");
+        fn_rel(cli); if (notif) fn_rel(notif);
+        close(lock_fd);
+        printf("{\"ok\":false,\"error\":\"zlog_arm_failed\"}\n");
+        return 1;
+    }
+
+    /* Prime all cache slots before opening the output so old buffered messages are
+     * not reported as if they were captured after the user pressed Start. */
+    for (size_t i = 0; i < nsrc; i++) {
+        uint8_t resp[0x40c];
+        int n = sig_fetch_zlog(cli, fn_send, sources[i].log_id, sources[i].log_type, resp);
+        if (n < 12) continue;
+        const uint8_t *raw = resp + 8;
+        SigSource *actual = sig_actual_source(sources, nsrc, sig_le16(raw + 2), sources[i].log_type);
+        if (actual) sig_prime_source(actual, raw, (size_t)n);
+    }
+
+    FILE *out = fopen(out_jsonl, "w");
+    if (!out) {
+        zte_arm_zlog_switch_cli(cli, fn_send);
+        sig_write_status(status_json, false, started, duration_sec, 0, 0, 1, 0, "output_open_failed");
+        fn_rel(cli); if (notif) fn_rel(notif);
+        close(lock_fd);
+        printf("{\"ok\":false,\"error\":\"output_open_failed\"}\n");
+        return 1;
+    }
+    setvbuf(out, NULL, _IOLBF, 0);
+
+    static SigAssembler nr_assembler, lte_assembler;
+    memset(&nr_assembler, 0, sizeof(nr_assembler));
+    memset(&lte_assembler, 0, sizeof(lte_assembler));
+    unsigned count = 0, fragments = 0, errors = 0;
+    unsigned long long raw_bytes = 0;
+    const char *reason = "completed";
+    uint64_t started_mono = monotonic_ms();
+    uint64_t last_status = 0, last_rearm = started_mono;
+    sig_write_status(status_json, true, started, duration_sec, count, fragments, errors, raw_bytes, "running");
+
+    while (!g_stop) {
+        uint64_t now_mono = monotonic_ms();
+        if (duration_sec > 0 && now_mono - started_mono >= (uint64_t)duration_sec * 1000ULL) {
+            reason = "duration";
+            break;
+        }
+        if (now_mono - last_rearm >= 5000ULL) {
+            if (zte_arm_zlog_ids_cli(cli, fn_send, arm_ids, arm_count) != 0) errors++;
+            last_rearm = now_mono;
+        }
+
+        for (size_t i = 0; i < nsrc && !g_stop; i++) {
+            uint8_t resp[0x40c];
+            int fetched = sig_fetch_zlog(cli, fn_send, sources[i].log_id, sources[i].log_type, resp);
+            if (fetched < 0) { errors++; continue; }
+            if (fetched < 12) continue;
+            size_t rlen = (size_t)fetched;
+            const uint8_t *raw = resp + 8;
+            uint16_t actual_id = sig_le16(raw + 2);
+            SigSource *src = sig_actual_source(sources, nsrc, actual_id, sources[i].log_type);
+            if (!src) continue; /* Do not mislabel a log unknown to this capture build. */
+            if (src->last_len == rlen && memcmp(src->last_data, raw, rlen) == 0) continue;
+            sig_prime_source(src, raw, rlen);
+            raw_bytes += rlen;
+
+            SigParsed p;
+            memset(&p, 0, sizeof(p));
+            p.emit = true;
+            if (src->log_id == 0xB821 || src->log_id == 0xB0C0) {
+                sig_parse_rrc(src, raw, rlen, src->log_id == 0xB821 ? &nr_assembler : &lte_assembler, &p);
+            } else {
+                sig_parse_nas(src, raw, rlen, &p);
+            }
+            if (!p.emit) { fragments++; continue; }
+            if (!p.rat) p.rat = src->rat;
+            if (!p.layer) p.layer = src->layer;
+            if (!p.direction) p.direction = src->direction;
+            if (!p.channel) p.channel = src->layer;
+            if (!p.name) p.name = src->layer;
+            if (!p.payload) { p.payload = raw; p.payload_len = rlen; }
+
+            uint64_t qxdm_ts = 0;
+            if (rlen >= 12) memcpy(&qxdm_ts, raw + 4, 8);
+            struct timespec rt;
+            clock_gettime(CLOCK_REALTIME, &rt);
+            uint64_t ts_ms = (uint64_t)rt.tv_sec * 1000ULL + (uint64_t)rt.tv_nsec / 1000000ULL;
+            count++;
+            fprintf(out, "{\"seq\":%u,\"ts_ms\":%llu,\"qxdm_ts\":\"%016llx\","
+                         "\"log_id\":\"%04X\",\"log_type\":%u,\"rat\":\"%s\",\"layer\":\"%s\","
+                         "\"direction\":\"%s\",\"channel\":\"%s\",\"name\":\"%s\","
+                         "\"version\":%u,\"pci\":%u,\"arfcn\":%u,\"pdu_id\":%u,\"segment_id\":%d,"
+                         "\"record_len\":%u,\"length\":%u,\"payload_hex\":",
+                    count, (unsigned long long)ts_ms, (unsigned long long)qxdm_ts,
+                    src->log_id, src->log_type, p.rat, p.layer, p.direction, p.channel, p.name,
+                    p.version, p.pci, p.arfcn, p.pdu_id, p.segment_id, (unsigned)rlen, (unsigned)p.payload_len);
+            sig_hex_json(out, p.payload, p.payload_len);
+            fprintf(out, ",\"raw_hex\":");
+            sig_hex_json(out, raw, rlen);
+            fprintf(out, "}\n");
+            fflush(out);
+            if ((int)count >= max_records) {
+                reason = "record_limit";
+                g_stop = 1;
+            }
+        }
+        if (monotonic_ms() - last_status >= 1000ULL) {
+            sig_write_status(status_json, true, started, duration_sec, count, fragments, errors, raw_bytes, "running");
+            last_status = monotonic_ms();
+        }
+        usleep(50000);
+    }
+    if (g_stop && strcmp(reason, "record_limit") != 0) reason = "stopped";
+    fclose(out);
+    zte_arm_zlog_switch_cli(cli, fn_send);
+    sig_write_status(status_json, false, started, duration_sec, count, fragments, errors, raw_bytes, reason);
+    fn_rel(cli);
+    if (notif) fn_rel(notif);
+    flock(lock_fd, LOCK_UN);
+    close(lock_fd);
+    printf("{\"ok\":true,\"count\":%u,\"reason\":\"%s\"}\n", count, reason);
+    return 0;
+}
+
 /* -------------------- 8. Onboard FM11NT082C / NTAG I2C NFC Wi-Fi Tap-to-Connect -------------------- */
 
 #include <sys/ioctl.h>
@@ -3562,7 +4178,7 @@ static int cmd_nfc_set(bool enable, const char *ssid, const char *enc, const cha
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "Usage: %s <ambr|arm-ambr|ca-info|lock-lte|unlock-lte|lock-nr|unlock-nr|set-imei|stream-neighbors|nfc-set> ...\n", argv[0]);
+        fprintf(stderr, "Usage: %s <ambr|arm-ambr|ca-info|lock-lte|unlock-lte|lock-nr|unlock-nr|set-imei|stream-neighbors|stream-signaling|nfc-set> ...\n", argv[0]);
         return 1;
     }
     const char *cmd = argv[1];
@@ -3597,6 +4213,8 @@ int main(int argc, char **argv) {
         return cmd_nv_tool("nv-write", (uint16_t)strtoul(argv[2], NULL, 0), strtoull(argv[3], NULL, 0));
     } else if (strcmp(cmd, "stream-neighbors") == 0 && argc >= 5) {
         return cmd_stream_neighbors(argv[2], argv[3], atoi(argv[4]));
+    } else if (strcmp(cmd, "stream-signaling") == 0 && argc >= 6) {
+        return cmd_stream_signaling(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
     } else if (strcmp(cmd, "nfc-set") == 0 && argc >= 3) {
         bool en = (strcmp(argv[2], "1") == 0 || strcmp(argv[2], "true") == 0);
         const char *ssid = (argc >= 4) ? argv[3] : "ZTE_U60Pro";

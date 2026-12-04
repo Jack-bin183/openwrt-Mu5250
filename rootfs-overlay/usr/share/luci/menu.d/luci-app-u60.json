@@ -38,9 +38,18 @@
 		}
 	},
 
+	"admin/modem/signaling": {
+		"title": "信令分析",
+		"order": 4,
+		"action": {
+			"type": "view",
+			"path": "u60/signaling"
+		}
+	},
+
 	"admin/modem/voice": {
 		"title": "语音通话与 SIP",
-		"order": 4,
+		"order": 5,
 		"action": {
 			"type": "view",
 			"path": "u60/voice"
@@ -49,7 +58,7 @@
 
 	"admin/modem/tools": {
 		"title": "短信与工具",
-		"order": 5,
+		"order": 6,
 		"action": {
 			"type": "view",
 			"path": "u60/tools"
@@ -58,7 +67,7 @@
 
 	"admin/modem/screen": {
 		"title": "机身屏幕与移动端",
-		"order": 6,
+		"order": 7,
 		"action": {
 			"type": "view",
 			"path": "u60/screen"

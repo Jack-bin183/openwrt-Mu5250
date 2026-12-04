@@ -14,6 +14,15 @@ const ORIG_IMEI     = '/data/openwrt-custom/state/original-imei.txt';
 const SMS_READ_FILE = '/data/openwrt-custom/state/sms_read.dat';
 const DISM_FILE     = '/data/openwrt-custom/state/dismissed_notifs.dat';
 const QMI_DIAG      = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /usr/libexec/u60-qmi-diag';
+const SIG_JSONL     = '/tmp/u60-signaling.jsonl';
+const SIG_STATUS    = '/tmp/u60-signaling-status.json';
+const SIG_LOG       = '/tmp/u60-signaling.log';
+const SIG_DECODER   = '/usr/libexec/u60-signaling-decode.py';
+const SIG_RUNTIME   = '/usr/lib/u60-signaling/pycrate.zip';
+const SIG_PYTHON    = '/usr/bin/python3';
+const SIG_WORKER_STATUS = '/tmp/u60-signaling-decoder-status.json';
+const SIG_WORKER_LOG = '/tmp/u60-signaling-decoder.log';
+const SIG_WORKER_PORT = 59525;
 
 function sh(cmd) {
 	let p = fs.popen(cmd + ' 2>/dev/null', 'r');
@@ -588,9 +597,269 @@ function build_submit_pdus_ucs2(dest, message) {
 	return pdus;
 }
 
+function sig_decoder_ready() {
+	return !!(fs.access(SIG_PYTHON) && fs.access(SIG_DECODER) && fs.access(SIG_RUNTIME));
+}
+
+function sig_worker_alive(pid) {
+	pid = int(pid || 0);
+	if (pid <= 1) return false;
+	let cmdline = fs.readfile(`/proc/${pid}/cmdline`) || '';
+	let exe = fs.readlink(`/proc/${pid}/exe`) || '';
+	return index(exe, 'python3') >= 0 && index(cmdline, SIG_DECODER) >= 0 && index(cmdline, '--worker') >= 0;
+}
+
+function sig_worker_state() {
+	let st = json(fs.readfile(SIG_WORKER_STATUS) || '{}') || {};
+	st.alive = sig_worker_alive(st.pid);
+	if (!st.alive) st.state = 'stopped';
+	return st;
+}
+
+function sig_worker_start() {
+	if (!sig_decoder_ready()) return false;
+	let st = sig_worker_state();
+	if (st.alive) return true;
+	// The status file can lag a newly exec'd worker by a few milliseconds.
+	// Check matching live Python processes as well to avoid duplicate starts.
+	for (let pid_raw in split(sh(`pgrep -f ${sq(SIG_DECODER)}`), /\s+/)) {
+		if (sig_worker_alive(pid_raw)) return true;
+	}
+	spawn_detached(`PYTHONPATH=${sq(SIG_RUNTIME)} PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore ${sq(SIG_PYTHON)} ${sq(SIG_DECODER)} --worker`, SIG_WORKER_LOG);
+	return true;
+}
+
+function sig_worker_call(command) {
+	return safe_json_obj(sh(`printf '%s\n' ${sq(command)} | timeout 50 nc 127.0.0.1 ${SIG_WORKER_PORT}`));
+}
+
+function sig_write_state(st) {
+	let tmp = `${SIG_STATUS}.tmp.${MY_PID}`;
+	fs.writefile(tmp, sprintf('%J\n', st));
+	fs.rename(tmp, SIG_STATUS);
+}
+
+function sig_process_running(pid) {
+	pid = int(pid || 0);
+	if (pid <= 1) return false;
+	let cmdline = fs.readfile(`/proc/${pid}/cmdline`);
+	let exe = fs.readlink(`/proc/${pid}/exe`) || '';
+	if (!cmdline) return false;
+	// This image execs the diag binary through the musl loader. In that case
+	// /proc/<pid>/exe points to /lib/libc.so rather than the diag executable.
+	let exe_ok = index(exe, 'u60-qmi-diag') >= 0 || exe == '/lib/libc.so' || index(exe, 'ld-musl-aarch64') >= 0;
+	return exe_ok && index(cmdline, '/usr/libexec/u60-qmi-diag') >= 0 &&
+		index(cmdline, 'stream-signaling') >= 0 && index(cmdline, SIG_JSONL) >= 0;
+}
+
+function sig_state() {
+	let st = json(fs.readfile(SIG_STATUS) || '{}') || {};
+	st.ok = true;
+	st.running = !!st.running;
+	st.count = int(st.count || 0);
+	st.errors = int(st.errors || 0);
+	st.raw_bytes = int(st.raw_bytes || 0);
+	st.decoder_available = sig_decoder_ready();
+	let worker = sig_worker_state();
+	st.decoder_state = worker.state || 'stopped';
+	st.decoder_warm = worker.state == 'ready';
+	st.decoder_cache_hits = int(worker.cache_hits || 0);
+	st.decoder_cache_entries = int(worker.cache_entries || 0);
+	if (st.running && !sig_process_running(st.pid)) {
+		st.running = false;
+		st.reason = 'process_exit';
+		st.remaining_sec = 0;
+		st.updated_ts = time();
+		sig_write_state(st);
+	}
+	return st;
+}
+
+function sig_read_record(sequence) {
+	let raw = fs.readfile(SIG_JSONL);
+	if (!raw) return null;
+	for (let ln in split(raw, /\r?\n/)) {
+		ln = trim(ln);
+		if (!length(ln) || substr(ln, 0, 1) != '{') continue;
+		try {
+			let rec = json(ln);
+			if (rec && int(rec.seq || -1) == sequence) return rec;
+		} catch (e) {}
+	}
+	return null;
+}
+
 let cmd = ARGV[0] || 'status';
 
-if (cmd == 'status') {
+if (cmd == 'signaling') {
+	let action = lc(trim('' + (ARGV[1] || 'status')));
+
+	if (action == 'warm') {
+		sig_worker_start();
+		let st = sig_state();
+		st.ok = true;
+		print(sprintf('%J\n', st));
+	} else if (action == 'start') {
+		let st = sig_state();
+		if (st.running) {
+			st.already_running = true;
+			print(sprintf('%J\n', st));
+			exit(0);
+		}
+		let duration_raw = '' + (ARGV[2] ?? '60');
+		let limit_raw = '' + (ARGV[3] ?? '2000');
+		if (!match(duration_raw, /^[0-9]+$/) || !match(limit_raw, /^[0-9]+$/)) {
+			print('{"ok":false,"error":"invalid_capture_parameters"}\n');
+			exit(1);
+		}
+		let duration = int(duration_raw);
+		let max_records = int(limit_raw);
+		if (duration < 0 || duration > 3600 || max_records < 1 || max_records > 20000) {
+			print('{"ok":false,"error":"invalid_capture_parameters"}\n');
+			exit(1);
+		}
+		sig_worker_start();
+		spawn_detached(`${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
+		let started = false;
+		for (let i = 0; i < 12; i++) {
+			sleep(100);
+			let cur = sig_state();
+			if (cur.running && sig_process_running(cur.pid)) {
+				st = cur;
+				started = true;
+				break;
+			}
+		}
+		st = sig_state();
+		st.ok = started;
+		if (!started) st.error = 'capture_start_failed';
+		print(sprintf('%J\n', st));
+		if (!started) exit(1);
+	} else if (action == 'stop') {
+		let st = sig_state();
+		let pid = int(st.pid || 0);
+		if (st.running && sig_process_running(pid)) system(`kill -TERM ${pid}`);
+		let stopped = !st.running;
+		for (let i = 0; st.running && i < 30; i++) {
+			sleep(100);
+			st = sig_state();
+			if (!st.running) { stopped = true; break; }
+		}
+		st = sig_state();
+		st.ok = stopped || !st.running;
+		if (!st.ok) st.error = 'capture_stop_timeout';
+		print(sprintf('%J\n', st));
+		if (!st.ok) exit(1);
+	} else if (action == 'list') {
+		let limit_raw = '' + (ARGV[2] || '300');
+		if (!match(limit_raw, /^[0-9]+$/)) limit_raw = '300';
+		let limit = int(limit_raw);
+		if (limit < 1) limit = 1;
+		if (limit > 2000) limit = 2000;
+		let items = [];
+		let raw = sh(`tail -n ${limit} ${sq(SIG_JSONL)}`);
+		for (let ln in split(raw, /\r?\n/)) {
+			ln = trim(ln);
+			if (!length(ln)) continue;
+			try {
+				let r = json(ln);
+				if (!r || int(r.seq || 0) <= 0) continue;
+				push(items, {
+					seq: int(r.seq), ts_ms: r.ts_ms, qxdm_ts: r.qxdm_ts,
+					log_id: r.log_id, rat: r.rat, layer: r.layer,
+					direction: r.direction, channel: r.channel, name: r.name,
+					pci: r.pci, arfcn: r.arfcn, pdu_id: r.pdu_id,
+					length: int(r.length || 0)
+				});
+			} catch (e) {}
+		}
+		let st = sig_state();
+		if (st.decoder_warm) {
+			let named = sig_worker_call(`NAMES ${limit}`);
+			if (named.ok && type(named.names) == 'object') {
+				for (let r in items) {
+					let decoded_name = named.names['' + r.seq];
+					if (decoded_name) r.name = decoded_name;
+				}
+			}
+			if (named.ok && type(named.directions) == 'object') {
+				for (let r in items) {
+					let decoded_direction = named.directions['' + r.seq];
+					if (decoded_direction) r.direction = decoded_direction;
+				}
+			}
+		}
+		print(sprintf('%J\n', {
+			ok: true, items, returned: length(items), total: st.count,
+			running: st.running, decoder_available: st.decoder_available
+		}));
+	} else if (action == 'detail') {
+		let seq_raw = '' + (ARGV[2] || '');
+		if (!match(seq_raw, /^[0-9]+$/) || int(seq_raw) <= 0) {
+			print('{"ok":false,"error":"invalid_sequence"}\n');
+			exit(1);
+		}
+		let sequence = int(seq_raw);
+		let rec = sig_read_record(sequence);
+		if (!rec) {
+			print(sprintf('%J\n', { ok: false, error: 'record_not_found', seq: sequence }));
+			exit(1);
+		}
+		if (!sig_decoder_ready()) {
+			print(sprintf('%J\n', {
+				ok: true, record: rec,
+				detail: {
+					decoded: false, reason: 'decoder_unavailable',
+					message: '未安装 Python/pycrate 解码运行时；原始信令、JSON 与 HEX 仍可查看。'
+				}
+			}));
+			exit(0);
+		}
+		let decoded = sig_worker_call('' + sequence);
+		if (!decoded.ok && decoded.error == null) {
+			sig_worker_start();
+			sleep(200);
+			decoded = sig_worker_call('' + sequence);
+		}
+		// Preserve the original one-shot decoder as a fallback if the worker
+		// cannot start or returns an invalid response.
+		if (!decoded.ok || type(decoded.record) != 'object' || type(decoded.detail) != 'object') {
+			let decode_cmd = `PYTHONPATH=${sq(SIG_RUNTIME)} PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore ${sq(SIG_PYTHON)} ${sq(SIG_DECODER)} ${sq(SIG_JSONL)} ${sequence}`;
+			decoded = safe_json_obj(sh(decode_cmd));
+		}
+		if (decoded.ok && type(decoded.record) == 'object' && type(decoded.detail) == 'object') {
+			print(sprintf('%J\n', decoded));
+		} else {
+			print(sprintf('%J\n', {
+				ok: true, record: rec,
+				detail: {
+					decoded: false, reason: 'decoder_failed',
+					message: '解码器未返回有效结果；已保留原始信令。'
+				}
+			}));
+		}
+	} else if (action == 'clear') {
+		let st = sig_state();
+		if (st.running) {
+			print('{"ok":false,"error":"capture_running","message":"请先停止抓取再清空记录"}\n');
+			exit(1);
+		}
+		fs.writefile(SIG_JSONL, '');
+		let cleared = {
+			ok: true, running: false, pid: 0, started_ts: 0, updated_ts: time(),
+			duration_sec: int(st.duration_sec || 0), remaining_sec: 0,
+			count: 0, fragments: 0, errors: 0, raw_bytes: 0,
+			reason: 'cleared', decoder_available: sig_decoder_ready()
+		};
+		sig_write_state(cleared);
+		print(sprintf('%J\n', cleared));
+	} else if (action == 'export') {
+		print(fs.readfile(SIG_JSONL) || '');
+	} else {
+		let st = sig_state();
+		print(sprintf('%J\n', st));
+	}
+} else if (cmd == 'status') {
 	fs.writefile('/tmp/u60-web.active', '' + time());
 	let s = fs.readfile(STATE_JSON);
 	if (s && length(s) > 20) {
