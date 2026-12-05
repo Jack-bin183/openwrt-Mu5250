@@ -401,7 +401,9 @@ function poll_operator_names() {
 		cached_slow.spn = us.spn;
 		cached_slow.spn_b2 = us.b2;
 	}
-	let pj = json(sh(`/usr/sbin/u60-nas-ctl plmn-name '${cached_modem.mcc}' '${cached_modem.mnc}'`) || '{}');
+	let plmn = cached_modem.registered_plmn;
+	let mnc = plmn ? substr(plmn, 3) : cached_modem.mnc;
+	let pj = json(sh(`/usr/sbin/u60-nas-ctl plmn-name '${cached_modem.mcc}' '${mnc}'`) || '{}');
 	if (pj && pj.ok) {
 		if (active_sim_slot_name() != 'internal') {
 			if (pj.spn && length(pj.spn) > 0) cached_slow.spn = pj.spn;
@@ -413,6 +415,7 @@ function poll_operator_names() {
 		cached_slow.zh_long = pj.zh_long || '';
 		cached_slow.eons_long = pj.eons_long || pj.long_name || '';
 		cached_slow.op_source = pj.source || '';
+		return pj;
 	}
 }
 
@@ -795,11 +798,20 @@ function poll_modem_medium() {
 	for (let c in carriers) bw_total += (c.bandwidth_mhz || 0);
 
 	let new_plmn  = (mcc && mnc) ? `${mcc}-${mnc}` : '';
+	let registered_plmn = '', serving_name = '';
 	if (reg && mcc != '' && mnc != '') {
+		let pcs = match(srv, /Full operator code info:[[:space:]]+MCC:[[:space:]]*'(\d+)'[[:space:]]+MNC:[[:space:]]*'(\d+)'[[:space:]]+MNC with PCS digit:[[:space:]]*'(yes|no)'/);
+		if (pcs && int(pcs[1]) == int(mcc) && int(pcs[2]) == int(mnc))
+			registered_plmn = sprintf(pcs[3] == 'yes' ? '%03d%03d' : '%03d%02d', int(mcc), int(mnc));
+		else if (int(mnc) >= 100)
+			registered_plmn = sprintf('%03d%03d', int(mcc), int(mnc));
 		cached_modem.mcc = mcc;
 		cached_modem.mnc = mnc;
+		cached_modem.registered_plmn = registered_plmn;
 		// Raw AF_QIPCRTR 0x0039/0x0044 takes <3ms: poll every medium tick so dynamic 5GMM UE-Logo updates appear immediately
-		poll_operator_names();
+		let names = poll_operator_names();
+		serving_name = trim(names?.zh_long || '') ||
+			(match(trim(desc), /^[A-Za-z0-9 _.+-]+$/) ? trim(desc) : '');
 	}
 
 	let op_info = map_operator_info(mcc, mnc, desc, roam,
@@ -817,6 +829,8 @@ function poll_modem_medium() {
 		mcc,
 		mnc,
 		plmn: new_plmn,
+		registered_plmn,
+		serving_name,
 		band: band_summary,
 		bandwidth_mhz: bw_total,
 		arfcn,

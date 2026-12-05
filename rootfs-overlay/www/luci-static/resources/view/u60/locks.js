@@ -128,6 +128,11 @@ function inferBandByRatArfcn(rat, arfcn) {
 	return 0;
 }
 
+function operatorText(english, traditionalChinese) {
+	var locale = (L.env && L.env.lang) || document.documentElement.lang;
+	return /^zh(?:[_-]|$)/i.test(locale || '') ? traditionalChinese : english;
+}
+
 return view.extend({
 	simPending: false,
 	simTarget: '',
@@ -143,6 +148,147 @@ return view.extend({
 		return this.fetchState();
 	},
 
+	buildOperatorSection: function() {
+		var self = this;
+		var writable = L.hasViewPermission();
+		var status = E('p', { 'class': 'u60-lk-sub', 'aria-live': 'polite' });
+		var state = E('span');
+		var choice = E('select', { 'class': 'cbi-input-select', 'id': 'u60-operator-plmn' });
+		var scan = E('button', { 'type': 'button', 'class': 'cbi-button' },
+			[ operatorText('Scan operators', '掃描電信業者') ]);
+		var lock = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-apply' },
+			[ operatorText('Lock to operator', '鎖定電信業者') ]);
+		var auto = E('button', { 'type': 'button', 'class': 'cbi-button' },
+			[ operatorText('Automatic selection', '恢復自動選網') ]);
+		var pending = false, loadedScan = '', expectedSlot = '', reported = '';
+
+		function invoke(args) {
+			return fs.exec('/usr/bin/u60-ctl', args).then(function(res) {
+				return JSON.parse(res.stdout || '{}');
+			});
+		}
+		function currentSlot() {
+			var latest = self.lastState || {};
+			return (latest.modem || {}).current_sim || latest.current_sim || '';
+		}
+		function controls(busy) {
+			scan.disabled = auto.disabled = choice.disabled = busy || !writable;
+			lock.disabled = busy || !writable || !choice.value || expectedSlot !== currentSlot();
+		}
+		function refresh() {
+			return invoke([ 'plmn-scan', 'status' ])
+				.then(function(found) {
+					var job = found.selection || {}, slot = currentSlot();
+					var busy = pending || found.scanning || job.selecting || found.confirming;
+					var serving = found.serving;
+					var reportKey = [ job.ts, serving && serving.plmn ].join('/');
+					self.operatorServing = serving || null;
+					self.operatorChecking = !!(job.selecting || found.confirming);
+					var heroName = document.getElementById('u60-lk-serving-name');
+					if (heroName) heroName.textContent = self.servingNetworkLabel(self.lastState || {});
+					var marker = [ found.ts, found.scanning, found.slot, slot, serving && serving.plmn ].join('/');
+					if (marker !== loadedScan && !found.scanning) {
+						loadedScan = marker;
+						var selected = expectedSlot === slot ? choice.value : '';
+						expectedSlot = found.ok && found.slot === slot ? slot : '';
+						var entries = expectedSlot && Array.isArray(found.items) ? found.items : [];
+						dom.content(choice, [ E('option', { 'value': '' },
+							[ operatorText('Select a scanned operator', '選擇已掃描的電信業者') ]) ].concat(
+							entries.filter(function(item) {
+								return /^[0-9]{3}$/.test(item.mcc) && /^[0-9]{2,3}$/.test(item.mnc);
+							}).map(function(item) {
+								var plmn = item.mcc + item.mnc;
+								var name = item.name ? item.name + ' · ' : '';
+								var note = item.forbidden ? operatorText(' · forbidden', ' · 禁止註冊') :
+									item.current ? operatorText(' · current', ' · 目前註冊') : '';
+								var option = E('option', { 'value': plmn }, [ name + plmn + note ]);
+								option.disabled = !!item.forbidden;
+								return option;
+							})
+						));
+						if (selected) choice.value = selected;
+						if (found.ts && found.ok === false)
+							status.textContent = operatorText('Operator scan failed.', '電信業者掃描失敗。');
+					}
+					if (found.scanning)
+						status.textContent = operatorText('Scanning for operators…', '正在掃描附近的電信業者…');
+					else if (job.selecting || found.confirming)
+						status.textContent = operatorText('Waiting for the modem to register…', '正在等待基頻選網…');
+					else if (job.ts && reported !== reportKey && job.slot === slot) {
+						reported = reportKey;
+						if (!job.ok)
+							status.textContent = job.restored ?
+								operatorText('Selection failed. The previous setting was restored.', '選網失敗，已恢復原設定。') :
+								operatorText('Could not verify operator selection.', '無法確認選網結果。');
+						else if (job.mode === 'auto')
+							status.textContent = operatorText('Automatic selection enabled.', '已恢復自動選網。');
+						else if (serving && serving.plmn === job.plmn)
+							status.textContent = operatorText('Locked to ', '已鎖定至 ') + job.plmn;
+						else
+							status.textContent = operatorText('Could not confirm registration on the selected operator.', '未能確認已註冊於所選業者。');
+					} else if (status.textContent === operatorText('Scanning for operators…', '正在掃描附近的電信業者…')) {
+						status.textContent = choice.options.length > 1 ?
+							operatorText('Scan complete.', '掃描完成。') : operatorText('No operators found.', '掃描未找到電信業者。');
+					}
+					var modem = (self.lastState || {}).modem || {};
+					var manual = modem.net_sel_mode === 'manual';
+					var registration = serving ? [ serving.name, serving.plmn ].filter(Boolean).join(' · ') : '';
+					state.textContent = (manual ? operatorText('Manual', '手動選網') : operatorText('Automatic', '自動選網')) +
+						' · ' + (registration ? operatorText('Registered: ', '目前註冊：') + registration :
+							(busy ? operatorText('Checking registration…', '正在確認註冊…') : operatorText('No registered network', '尚無註冊網路')));
+					controls(busy);
+				}).catch(function() {
+					status.textContent = operatorText('Could not read operator status.', '無法讀取電信業者狀態。');
+					controls(pending);
+				});
+		}
+		function submit(args) {
+			pending = true;
+			controls(true);
+			return invoke(args).then(function(result) {
+				if (!result.ok)
+					status.textContent = result.error === 'busy' ?
+						operatorText('A scan or selection is already in progress.', '掃描或選網正在進行。') :
+						operatorText('Could not start the operation.', '無法開始操作。');
+			}).catch(function() {
+				status.textContent = operatorText('Could not start the operation.', '無法開始操作。');
+			}).finally(function() { pending = false; return refresh(); });
+		}
+		scan.addEventListener('click', function() { return submit([ 'plmn-scan' ]); });
+		lock.addEventListener('click', function() {
+			var plmn = choice.value;
+			if (/^[0-9]{5,6}$/.test(plmn) && expectedSlot === currentSlot())
+				return submit([ 'plmn-select', 'manual', plmn.slice(0, 3), plmn.slice(3), expectedSlot ]);
+		});
+		auto.addEventListener('click', function() {
+			return submit([ 'plmn-select', 'auto', '', '', currentSlot() ]);
+		});
+		choice.addEventListener('change', function() { controls(false); });
+		controls(true);
+		poll.add(refresh);
+		return E('div', { 'class': 'cbi-section u60-lk-sec', 'id': 'u60-operator-lock' }, [
+			E('div', { 'class': 'u60-lk-sec-hdr' }, [
+				E('div', { 'class': 'u60-lk-sec-title' }, [ operatorText('Operator selection', '電信業者鎖定') ]),
+				state
+			]),
+			E('div', { 'class': 'u60-form-grid' }, [
+				E('label', {}, [ E('span', {}, [ 'MCC / MNC' ]), choice ]),
+				E('div', { 'style': 'display:flex;gap:6px;flex-wrap:wrap;' }, [ scan, lock, auto ])
+			]),
+			status
+		]);
+	},
+
+	servingNetworkLabel: function(st) {
+		var modem = st.modem || {};
+		if (st.airplane_mode) return operatorText('Cellular radio is off', '行動網路已關閉');
+		if (this.operatorChecking) return operatorText('Checking registration…', '正在確認註冊…');
+		if (this.operatorServing) return this.operatorServing.name || this.operatorServing.plmn;
+		if (this.operatorServing === undefined && modem.registered)
+			return modem.serving_name || modem.registered_plmn || modem.plmn || operatorText('Registered', '已註冊');
+		return operatorText('Searching for network', '搜尋網路中');
+	},
+
 	buildHeroContent: function(st) {
 		var self = this;
 		var m = st.modem || {};
@@ -153,14 +299,15 @@ return view.extend({
 		var rsrp = Number(m.rsrp != null ? m.rsrp : -110);
 		var ratCol = airMode ? '#f59e0b' : (!m.registered ? '#64748b' : ((rsrp >= -85) ? '#10b981' : ((rsrp >= -100) ? '#3b82f6' : '#f59e0b')));
 
+		var network = this.servingNetworkLabel(st);
 		var badges = [
 			E('span', {
 				'style': 'padding:4px 12px;border-radius:999px;font-weight:700;font-size:12.5px;color:#fff;background:' + ratCol
 			}, [ airMode ? '飞行模式' : (m.rat || '5G') ]),
-			E('span', { 'style': 'font-size:20px;font-weight:800;' }, [
-				airMode ? '蜂窝射频已关闭' : (m.operator_zh || '搜索网络中')
-			])
+			E('span', { 'id': 'u60-lk-serving-name', 'style': 'font-size:20px;font-weight:800;' }, [ network ])
 		];
+		if (!airMode && m.spn && m.spn !== network)
+			badges.push(E('span', {}, [ operatorText('SIM brand: ', 'SIM 品牌：') + m.spn ]));
 
 		if (hasIntSim) {
 			var simTxt = self.simPending
@@ -563,6 +710,7 @@ return view.extend({
 		});
 		modeSec.appendChild(modeGrid);
 		body.appendChild(modeSec);
+		body.appendChild(this.buildOperatorSection());
 
 		// 2. Interactive Band Lock
 		var makeBandPills = function(bands, prefix, activeMap, campedMap, clsName) {

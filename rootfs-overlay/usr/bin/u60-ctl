@@ -14,6 +14,8 @@ const ORIG_IMEI     = '/data/openwrt-custom/state/original-imei.txt';
 const SMS_READ_FILE = '/data/openwrt-custom/state/sms_read.dat';
 const DISM_FILE     = '/data/openwrt-custom/state/dismissed_notifs.dat';
 const QMI_DIAG      = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /usr/libexec/u60-qmi-diag';
+const PLMN_JOB      = '/tmp/u60-plmn-select.json';
+const PLMN_SCAN_LOCK = '/tmp/u60-plmn-scanning';
 
 function sh(cmd) {
 	let p = fs.popen(cmd + ' 2>/dev/null', 'r');
@@ -182,6 +184,118 @@ function trigger_slow_refresh() {
 function spawn_detached(cmd_str, log_file) {
 	let lf = log_file || '/dev/null';
 	system(`(trap '' HUP PIPE; exec </dev/null >${lf} 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; ${cmd_str}) &`);
+}
+
+function plmnJob() {
+	let job = safe_json_obj(fs.readfile(PLMN_JOB));
+	if (job.selecting && time() - (job.ts || 0) > 420)
+		return { ...job, ok: false, selecting: false, error: 'timeout' };
+	return job.selecting == null ? { ok: true, selecting: false } : job;
+}
+
+function savePlmnJob(job) {
+	let temp = PLMN_JOB + '.' + MY_PID;
+	return fs.writefile(temp, sprintf('%J\n', { ...job, ts: time() })) &&
+	       fs.rename(temp, PLMN_JOB);
+}
+
+function plmnScanStatus(scan) {
+	let st = safe_json_obj(fs.readfile(STATE_JSON));
+	let modem = st.modem || {};
+	let slot = modem.current_sim || st.current_sim || '';
+	let selection = plmnJob();
+	let items = scan.slot == slot && type(scan.items) == 'array' ? scan.items : [];
+	for (let item in items)
+		item.current = false;
+
+	let serving = null;
+	if (modem.registered && !st.airplane_mode && !scan.scanning && !selection.selecting &&
+	    match('' + modem.mcc, /^[0-9]{1,3}$/) && match('' + modem.mnc, /^[0-9]{1,3}$/)) {
+		// Older modem snapshots may omit the MNC width. Only infer it from a unique scan match.
+		let code = modem.registered_plmn || '';
+		if (!code) {
+			let candidates = filter(items, item =>
+				int(item.mcc) == int(modem.mcc) && int(item.mnc) == int(modem.mnc));
+			if (length(candidates) == 1)
+				code = candidates[0].mcc + candidates[0].mnc;
+		}
+		let name = modem.serving_name || '';
+		for (let item in items) {
+			if (item.mcc + item.mnc == code) {
+				item.current = true;
+				name = item.name || name;
+			}
+		}
+		serving = { plmn: code || modem.plmn || '', name };
+	}
+	// AT can report success before the next NAS registration sample is published.
+	let confirming = selection.ok && selection.mode == 'manual' && !selection.selecting &&
+	                 selection.slot == slot && selection.ts && time() - selection.ts < 15 &&
+	                 serving?.plmn != selection.plmn;
+	if (confirming) {
+		for (let item in items)
+			item.current = false;
+		serving = null;
+	}
+	return { ...scan, items, serving, selection, confirming: !!confirming };
+}
+
+function plmnAT(command) {
+	let response = safe_json_obj(sh(`/usr/sbin/u60-nas-ctl at ${sq(command)}`));
+	let raw = response.response || '';
+	return response.ok && match(raw, /(^|\n)OK$/) ? raw : '';
+}
+
+function readPlmnSelection() {
+	if (!plmnAT('AT+COPS=3,2')) return null;
+	let row = match(plmnAT('AT+COPS?'), /\+COPS:[[:space:]]*([0124])(,[[:space:]]*2,[[:space:]]*"([0-9]{5,6})")?/);
+	return row ? { mode: int(row[1]), plmn: row[3] || '' } : null;
+}
+
+function setPlmnSelection(mode, plmn) {
+	return plmnAT(mode == 0 || mode == 2 ? `AT+COPS=${mode}` : `AT+COPS=${mode},2,"${plmn}"`);
+}
+
+function applyPlmnSelection(request, previous) {
+	let mode = request.mode == 'manual' ? 1 : 0;
+	setPlmnSelection(mode, request.plmn);
+	let now = readPlmnSelection();
+	if (sh('/usr/sbin/u60-sim current') != request.slot)
+		return { ok: false, error: 'sim_changed' };
+	if (now && now.mode == mode && (mode == 0 || now.plmn == request.plmn))
+		return { ok: true, mode: request.mode, plmn: now.plmn, registered: !!now.plmn };
+
+	// A timeout can occur after the modem applies a change. Read back before restoring.
+	setPlmnSelection(previous.mode, previous.plmn);
+	let restored = readPlmnSelection();
+	let rollback = restored && restored.mode == previous.mode &&
+	               (previous.mode == 0 || previous.mode == 2 || restored.plmn == previous.plmn);
+	return { ok: false, error: 'selection_failed', restored: !!rollback };
+}
+
+function selectPlmn(request) {
+	let slot = sh('/usr/sbin/u60-sim current');
+	if (slot != request.slot || (slot != 'internal' && slot != 'external'))
+		return { ok: false, error: 'sim_changed' };
+	if (fs.access('/data/openwrt-custom/state/airplane-mode.enabled'))
+		return { ok: false, error: 'airplane_mode_active' };
+
+	let at = fs.open('/tmp/u60-at.lock', 'a');
+	if (!at || !at.lock('xn')) return { ok: false, error: 'busy' };
+
+	let previous = readPlmnSelection();
+	let result = { ok: false, error: 'readback_failed' };
+	if (previous && (previous.mode == 0 || previous.mode == 2 || previous.plmn)) {
+		system('/etc/init.d/u60-5g stop >/dev/null 2>&1');
+		try { result = applyPlmnSelection(request, previous); }
+		catch (e) { result = { ok: false, error: 'selection_failed' }; }
+		if (!fs.access('/data/openwrt-custom/state/mobile-data.disabled') &&
+		    !fs.access('/data/openwrt-custom/state/airplane-mode.enabled'))
+			spawn_detached('/etc/init.d/u60-5g start');
+		trigger_slow_refresh();
+	}
+	at.close();
+	return result;
 }
 
 function csv_ensure_band(csv_raw, bnum) {
@@ -659,6 +773,11 @@ if (cmd == 'status') {
 		print('{"ok":false,"error":"请先关闭飞行模式再切换 SIM 卡"}\n');
 		exit(1);
 	}
+	let gate = fs.open('/tmp/u60-plmn-queue.lock', 'a');
+	if (!gate || !gate.lock('xn') || plmnJob().selecting || fs.access(PLMN_SCAN_LOCK)) {
+		print('{"ok":false,"error":"operator_selection_busy"}\n');
+		exit(1);
+	}
 	let out = sh(`/usr/sbin/u60-sim set '${slot}'`);
 	if (out != slot) {
 		print(sprintf('%J\n', { ok: false, slot, error: '目标 SIM 卡未在位或基带拒绝切换' }));
@@ -682,9 +801,9 @@ if (cmd == 'status') {
 	print((out || '{"ok":false}') + '\n');
 } else if (cmd == 'plmn-scan-worker') {
 	const PLMN_SCAN_JSON = '/tmp/u60-plmn-scan.json';
-	const PLMN_SCAN_LOCK = '/tmp/u60-plmn-scanning';
 	fs.writefile(PLMN_SCAN_LOCK, '' + time() + '\n');
 	let st_cur = json(fs.readfile('/tmp/u60-state.json') || '{}') || {};
+	let slot = sh('/usr/sbin/u60-sim current');
 	system('/etc/init.d/u60-5g stop >/dev/null 2>&1 || true');
 	sleep(2500);
 	let mp_cur = '' + (st_cur.mode_pref || '');
@@ -697,16 +816,13 @@ if (cmd == 'status') {
 		system('/etc/init.d/u60-5g start >/dev/null 2>&1 &');
 	}
 	let items = (rj && type(rj.items) == 'array') ? rj.items : [];
-	let cur_mcc = '' + (st_cur.mcc || '');
-	let cur_mnc = '' + (st_cur.mnc || '');
 	for (let it in items) {
 		if (scan_arg == 'auto' && it.rat == '4G')
 			it.rat = '5G/4G';
-		if (cur_mcc && it.mcc == cur_mcc && cur_mnc !== '' && int(it.mnc) == int(cur_mnc))
-			it.current = true;
 	}
 	let out_obj = {
-		ok: !!(rj && rj.ok),
+		ok: !!(rj && rj.ok) && slot == sh('/usr/sbin/u60-sim current'),
+		slot,
 		scanning: false,
 		ts: time(),
 		items
@@ -719,18 +835,20 @@ if (cmd == 'status') {
 	exit(0);
 } else if (cmd == 'plmn-scan') {
 	const PLMN_SCAN_JSON = '/tmp/u60-plmn-scan.json';
-	const PLMN_SCAN_LOCK = '/tmp/u60-plmn-scanning';
 	if (ARGV[1] == 'status') {
-		let cur = fs.readfile(PLMN_SCAN_JSON);
-		if (cur && length(cur) > 10) {
-			print(cur);
-		} else {
-			print(sprintf('%J\n', { ok: true, scanning: !!fs.access(PLMN_SCAN_LOCK), items: [] }));
-		}
+		let cur = safe_json_obj(fs.readfile(PLMN_SCAN_JSON));
+		if (cur.ok == null)
+			cur = { ok: true, scanning: !!fs.access(PLMN_SCAN_LOCK), items: [] };
+		print(sprintf('%J\n', plmnScanStatus(cur)));
 		exit(0);
 	}
 	if (fs.access('/data/openwrt-custom/state/airplane-mode.enabled')) {
 		print('{"ok":false,"error":"airplane_mode_active"}\n');
+		exit(1);
+	}
+	let gate = fs.open('/tmp/u60-plmn-queue.lock', 'a');
+	if (!gate || !gate.lock('xn') || plmnJob().selecting) {
+		print('{"ok":false,"error":"busy"}\n');
 		exit(1);
 	}
 	let prev = json(fs.readfile(PLMN_SCAN_JSON) || '{}') || {};
@@ -743,52 +861,59 @@ if (cmd == 'status') {
 		fs.rename(PLMN_SCAN_JSON + '.tmp', PLMN_SCAN_JSON);
 		spawn_detached('flock -n /tmp/u60-plmn-scan.flock /usr/bin/u60-ctl plmn-scan-worker', '/tmp/u60-plmn-scan.log');
 	}
-	print(sprintf('%J\n', { ok: true, scanning: true, items: prev_items }));
+	print(sprintf('%J\n', plmnScanStatus({ ok: true, scanning: true, slot: prev.slot, items: prev_items })));
+} else if (cmd == 'plmn-select-worker') {
+	let request = plmnJob();
+	if (!request.selecting) exit(1);
+	let result;
+	try { result = selectPlmn(request); }
+	catch (e) { result = { ok: false, error: 'selection_failed' }; }
+	savePlmnJob({ ...result, selecting: false, slot: request.slot });
+	exit(result.ok ? 0 : 1);
 } else if (cmd == 'plmn-select') {
 	let mode = lc(trim('' + (ARGV[1] || 'auto')));
-	fs.mkdir('/data/openwrt-custom/state');
-	if (mode == 'auto' || mode == 'automatic') {
-		fs.writefile('/data/openwrt-custom/state/plmn-pref.json', '{"mode":"auto"}\n');
-		let sel_sh = `flock -w 25 /tmp/u60-plmn-sel.flock sh -c '` +
-			`/etc/init.d/u60-5g stop >/dev/null 2>&1 || :; ` +
-			`/usr/sbin/u60-nas-ctl set-plmn auto >/dev/null 2>&1 || :; ` +
-			`i=0; while [ $i -lt 6 ]; do sleep 1; i=$((i + 1)); ` +
-			`  qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null | grep -q "Registration state: '\''registered'\''" && break; ` +
-			`done; ` +
-			`[ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g start >/dev/null 2>&1 || :; ` +
-			`echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1'`;
-		spawn_detached(sel_sh, '/tmp/u60-plmn-sel.log');
-		trigger_slow_refresh();
-		print('{"ok":true,"mode":"auto"}\n');
-	} else {
-		let mcc = '', mnc = '';
-		if (mode == 'manual') {
-			mcc = replace('' + (ARGV[2] || ''), /[^0-9]/g, '');
-			mnc = replace('' + (ARGV[3] || ''), /[^0-9]/g, '');
-		} else {
-			let p = split(mode, /[-_]/);
-			if (length(p) == 2) {
-				mcc = replace(p[0], /[^0-9]/g, '');
-				mnc = replace(p[1], /[^0-9]/g, '');
-			}
-		}
-		if (length(mcc) != 3 || length(mnc) < 1 || length(mnc) > 3) {
+	if (mode == 'status') {
+		print(sprintf('%J\n', plmnJob()));
+		exit(0);
+	}
+
+	let plmn = '';
+	if (mode != 'auto' && mode != 'automatic') {
+		let pair = mode == 'manual' ? [ ARGV[2] || '', ARGV[3] || '' ] : split(mode, /[-_]/);
+		if (length(pair) != 2 || !match(pair[0], /^[0-9]{3}$/) || !match(pair[1], /^[0-9]{1,3}$/)) {
 			print('{"ok":false,"error":"invalid_plmn"}\n');
 			exit(1);
 		}
-		fs.writefile('/data/openwrt-custom/state/plmn-pref.json', sprintf('%J\n', { mode: 'manual', mcc, mnc }));
-		let sel_sh = `flock -w 25 /tmp/u60-plmn-sel.flock sh -c '` +
-			`/etc/init.d/u60-5g stop >/dev/null 2>&1 || :; ` +
-			`/usr/sbin/u60-nas-ctl set-plmn manual ${mcc} ${mnc} >/dev/null 2>&1 || :; ` +
-			`i=0; while [ $i -lt 8 ]; do sleep 1; i=$((i + 1)); ` +
-			`  qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null | grep -q "Registration state: '\''registered'\''" && break; ` +
-			`done; ` +
-			`[ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g start >/dev/null 2>&1 || :; ` +
-			`echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1'`;
-		spawn_detached(sel_sh, '/tmp/u60-plmn-sel.log');
-		trigger_slow_refresh();
-		print(sprintf('%J\n', { ok: true, mode: 'manual', mcc, mnc }));
+		plmn = pair[0] + (length(pair[1]) == 1 ? '0' : '') + pair[1];
+		mode = 'manual';
+	} else {
+		mode = 'auto';
 	}
+
+	let slot = sh('/usr/sbin/u60-sim current');
+	let expected_slot = ARGV[4] || '';
+	if ((slot != 'internal' && slot != 'external') || (expected_slot && expected_slot != slot)) {
+		print('{"ok":false,"error":"sim_changed"}\n');
+		exit(1);
+	}
+	let gate = fs.open('/tmp/u60-plmn-queue.lock', 'a');
+	if (!gate || !gate.lock('xn') || plmnJob().selecting || fs.access(PLMN_SCAN_LOCK)) {
+		print('{"ok":false,"error":"busy"}\n');
+		exit(1);
+	}
+	let request = { ok: true, selecting: true, slot, mode, plmn };
+	if (plmn) {
+		request.mcc = substr(plmn, 0, 3);
+		request.mnc = substr(plmn, 3);
+	}
+	let queued = savePlmnJob(request);
+	gate.close();
+	if (!queued || spawn_detached('/usr/bin/u60-ctl plmn-select-worker', '/tmp/u60-plmn-sel.log') != 0) {
+		savePlmnJob({ ok: false, selecting: false, error: 'start_failed' });
+		print('{"ok":false,"error":"start_failed"}\n');
+		exit(1);
+	}
+	print(sprintf('%J\n', request));
 } else if (cmd == 'apn-get') {
 	let cfg = json(fs.readfile('/data/openwrt-custom/state/apn-cfg.json') || '{}') || {};
 	let st = json(fs.readfile(STATE_JSON) || '{}') || {};
