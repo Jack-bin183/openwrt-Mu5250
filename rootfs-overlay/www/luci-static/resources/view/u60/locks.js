@@ -158,7 +158,7 @@ return view.extend({
 		var section = E('div', { 'class': 'cbi-section u60-lk-sec' }, [
 			E('div', { 'class': 'u60-lk-sec-hdr' }, [
 				E('div', { 'class': 'u60-lk-sec-title' }, [ apnText('APN settings', 'APN 設定') ]),
-				E('span', { 'id': 'u60-apn-live' }, [ apnText('Current APN: ', '目前 APN：') + ((config && config.live_apn) || '—') ])
+				E('span', { 'id': 'u60-apn-live' }, [ apnText('Data-call APN: ', '目前數據 APN：') + ((config && config.live_apn) || '—') ])
 			])
 		]);
 		if (!config) {
@@ -511,7 +511,7 @@ return view.extend({
 		var m = st.modem || {};
 		var hasIntSim = !!(m.has_internal_sim || st.has_internal_sim);
 		var liveApn = document.getElementById('u60-apn-live');
-		if (liveApn) liveApn.textContent = apnText('Current APN: ', '目前 APN：') + (m.dnn || '—');
+		if (liveApn) liveApn.textContent = apnText('Data-call APN: ', '目前數據 APN：') + (m.data_apn || '—');
 
 		var h2El = document.getElementById('u60-lk-h2');
 		if (h2El) {

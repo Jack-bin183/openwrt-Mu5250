@@ -793,7 +793,7 @@ if (cmd == 'status') {
 } else if (cmd == 'apn-get') {
 	let cfg = safe_json_obj(fs.readfile(APN_CFG));
 	let st = safe_json_obj(fs.readfile(STATE_JSON));
-	let live_apn = st.modem?.dnn || '';
+	let live_apn = st.modem?.data_apn || '';
 	print(sprintf('%J\n', {
 		ok: true,
 		mode: (cfg.mode == 'manual') ? 'manual' : 'auto',

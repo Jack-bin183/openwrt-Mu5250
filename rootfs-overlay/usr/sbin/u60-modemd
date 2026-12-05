@@ -306,7 +306,7 @@ let g_last_traf_save = 0;
 function read_live_5g_env() {
 	let s5g = read_first('/tmp/run/u60-5g.env', '');
 	if (!s5g) s5g = read_first('/tmp/u60-5g.state', '');
-	let dns1 = '', dns2 = '', apn = '';
+	let dns1 = '', dns2 = '', apn = '', ready = false;
 	for (let l in split(s5g, '\n')) {
 		l = trim(l);
 		if (substr(l, 0, 10) == 'IPV4_DNS1=') dns1 = substr(l, 10);
@@ -314,8 +314,9 @@ function read_live_5g_env() {
 		else if (substr(l, 0, 10) == 'IPV4_DNS2=') dns2 = substr(l, 10);
 		else if (substr(l, 0, 9) == 'IP4_DNS2=') dns2 = substr(l, 9);
 		else if (substr(l, 0, 4) == 'APN=') apn = trim(substr(l, 4));
+		else if (l == 'READY=1') ready = true;
 	}
-	return { dns1, dns2, apn };
+	return { dns1, dns2, apn, ready };
 }
 
 function decode_iccid_bcd(bytes) {
@@ -2525,6 +2526,7 @@ function build_full_state(ui_active) {
 			ambr_dl_mbps: cached_slow.ambr_dl_mbps,
 			ambr_ul_mbps: cached_slow.ambr_ul_mbps,
 			dnn: cached_slow.dnn,
+			data_apn: env5g.ready ? env5g.apn : '',
 			ambr_source: cached_slow.ambr_source,
 			imei: cached_slow.imei,
 			original_imei: cached_slow.original_imei,
