@@ -2,7 +2,7 @@
 	"luci-app-u60-euicc": {
 		"description": "Read and manage profiles on the external eUICC",
 		"read": {
-			"ubus": { "u60.euicc": [ "card_info", "profiles", "job" ] }
+			"ubus": { "u60.euicc": [ "card_info", "profiles", "profile_imsi", "job" ] }
 		},
 		"write": {
 			"ubus": { "u60.euicc": [ "download", "enable" ] }

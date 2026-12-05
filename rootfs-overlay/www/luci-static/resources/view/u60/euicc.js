@@ -6,6 +6,7 @@
 'require dom';
 
 var profiles = rpc.declare({ object: 'u60.euicc', method: 'profiles', expect: { '': {} } });
+var profileImsi = rpc.declare({ object: 'u60.euicc', method: 'profile_imsi', params: [ 'iccid' ], expect: { '': {} } });
 var cardInfo = rpc.declare({ object: 'u60.euicc', method: 'card_info', params: [ 'full_eid' ], expect: { '': {} } });
 var job = rpc.declare({ object: 'u60.euicc', method: 'job', expect: { '': {} } });
 var download = rpc.declare({ object: 'u60.euicc', method: 'download', params: [ 'activation_code', 'trust_profile' ], expect: { '': {} } });
@@ -21,6 +22,8 @@ function errorText(key) {
 		backend_missing: t('The local profile assistant is unavailable.', '本機 Profile 管理程式尚未就緒。'),
 		card_unavailable: t('Could not read the eUICC in the external slot.', '無法讀取外部卡槽的 eUICC。'),
 		busy: t('An eUICC operation is in progress.', '正在執行 eUICC 操作。'),
+		imsi_inactive: t('IMSI is available while this profile is enabled.', '此 Profile 啟用後可讀取 IMSI。'),
+		imsi_unavailable: t('Could not read the IMSI for this profile from the external slot.', '目前無法從外部卡槽讀取此 Profile 的 IMSI。'),
 		invalid_input: t('Enter the full LPA activation code.', '請輸入完整的 LPA 啟用碼。'),
 		invalid_trust: t('Select a listed certificate group.', '請選擇清單中的憑證組。'),
 		trust_unavailable: t('The selected certificate group is unavailable.', '選擇的憑證組尚未安裝。'),
@@ -152,6 +155,10 @@ return view.extend({
 		}
 		var rows = result.profiles.map(function(p) {
 			var name = p.label || t('eSIM profile', 'eSIM Profile');
+			var details = E('button', {
+				'type': 'button', 'class': 'cbi-button', 'disabled': self.busy || null,
+				'click': function() { return self.showProfileDetails(p, name); }
+			}, [ t('Details', '詳細資料') ]);
 			var button = self.writable && !p.enabled ? E('button', {
 				'type': 'button', 'class': 'cbi-button cbi-button-action',
 				'disabled': self.busy || null,
@@ -161,7 +168,7 @@ return view.extend({
 				E('td', { 'class': 'td' }, [ name ]),
 				E('td', { 'class': 'td' }, [ '•••• ' + p.id.slice(-4) ]),
 				E('td', { 'class': 'td' }, [ p.enabled ? t('Enabled', '已啟用') : t('Disabled', '停用') ]),
-				E('td', { 'class': 'td' }, [ button ])
+				E('td', { 'class': 'td' }, [ details, ' ', button ])
 			]);
 		});
 		dom.content(this.list, E('table', { 'class': 'table' }, [
@@ -173,6 +180,41 @@ return view.extend({
 			])),
 			E('tbody', {}, rows)
 		]));
+	},
+
+	showProfileDetails: function(profile, title) {
+		var imsi = E('span', { 'aria-live': 'polite' }, [
+			profile.enabled ? t('Reading…', '讀取中…') : errorText('imsi_inactive')
+		]);
+		var profileClass = {
+			operational: t('Operational', '營運用'),
+			provisioning: t('Provisioning', '佈建用'),
+			test: t('Test', '測試用')
+		}[profile.profile_class];
+		var rows = [
+			cardRow(t('Profile name', 'Profile 名稱'), profile.name),
+			cardRow(t('Provider', '電信業者'), profile.provider),
+			cardRow(t('Status', '狀態'), profile.enabled ? t('Enabled', '已啟用') : t('Disabled', '停用')),
+			cardRow(t('Profile class', 'Profile 類型'), profileClass),
+			cardRow('ICCID', E('code', {}, [ profile.id ])),
+			cardRow('IMSI', imsi)
+		];
+		if (profile.nickname) rows.push(cardRow(t('Nickname', '暱稱'), profile.nickname));
+		if (profile.aid) rows.push(cardRow('ISD-P AID', E('code', {}, [ profile.aid ])));
+		ui.showModal(title, [
+			E('table', { 'class': 'table' }, E('tbody', {}, rows)),
+			E('div', { 'class': 'right' }, [
+				E('button', { 'type': 'button', 'class': 'btn', 'click': ui.hideModal }, [ t('Close', '關閉') ])
+			])
+		]);
+		if (profile.enabled) {
+			return profileImsi(profile.id).then(function(result) {
+				if (result.ok && /^[0-9]{6,15}$/.test(result.imsi))
+					dom.content(imsi, E('code', {}, [ result.imsi ]));
+				else
+					imsi.textContent = errorText(result.error || 'imsi_unavailable');
+			}).catch(function() { imsi.textContent = errorText('imsi_unavailable'); });
+		}
 	},
 
 	refresh: function() {

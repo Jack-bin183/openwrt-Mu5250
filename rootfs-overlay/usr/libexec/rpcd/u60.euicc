@@ -173,9 +173,61 @@ function profileStatus() {
 		profiles: map(filter(result.data, p => match('' + (p.iccid || ''), /^[0-9]{18,22}$/)), p => ({
 			id: p.iccid,
 			label: substr('' + (p.profileNickname || p.profileName || p.serviceProviderName || ''), 0, 120),
+			name: cardText(p.profileName),
+			nickname: cardText(p.profileNickname),
+			provider: cardText(p.serviceProviderName),
+			profile_class: match(cardText(p.profileClass), /^(operational|provisioning|test)$/) ? p.profileClass : '',
+			aid: match(cardText(p.isdpAid), /^([0-9a-fA-F]{2}){5,16}$/) ? p.isdpAid : '',
 			enabled: lc(p.profileState || '') == 'enabled'
 		}))
 	};
+}
+
+function readExternalEf(file) {
+	let handle = fs.popen('timeout 4 /usr/sbin/u60-nas-ctl uim-read-ef external ' + file + ' 2>/dev/null', 'r');
+	if (!handle) return '';
+	let data = lc(trim(handle.read('all') || ''));
+	return handle.close() == 0 ? data : '';
+}
+
+function swapBcd(data) {
+	return replace(data, /(.)(.)/g, '$2$1');
+}
+
+function externalIccid() {
+	let data = readExternalEf('iccid');
+	return match(data, /^[0-9a-f]{20}$/) ? replace(swapBcd(data), /f+$/, '') : '';
+}
+
+function decodeImsi(data) {
+	if (!match(data, /^0[2-8][0-9][19]([0-9a-f]{2}){1,7}$/)) return '';
+	let count = int(substr(data, 1, 1));
+	if (length(data) < (count + 1) * 2) return '';
+	let imsi = substr(data, 2, 1) + swapBcd(substr(data, 4, (count - 1) * 2));
+	if (substr(data, 3, 1) == '1') {
+		if (substr(imsi, -1) != 'f') return '';
+		imsi = substr(imsi, 0, length(imsi) - 1);
+	}
+	return match(imsi, /^[0-9]{6,15}$/) ? imsi : '';
+}
+
+function profileImsi(iccid) {
+	if (type(iccid) != 'string' || !match(iccid, /^[0-9]{18,22}$/))
+		return { ok: false, error: 'invalid_input' };
+	let job = getJob();
+	if (job.phase == 'queued' || job.phase == 'running') return { ok: false, error: 'busy' };
+	let result = profileStatus();
+	if (!result.ok) return result;
+	if (!length(filter(result.profiles, p => p.id == iccid && p.enabled)))
+		return { ok: false, error: 'imsi_inactive' };
+	// EF_IMSI belongs to the exposed USIM. Verify its ICCID on both sides of the read.
+	if (externalIccid() != iccid) return { ok: false, error: 'imsi_unavailable' };
+	let imsi = decodeImsi(readExternalEf('imsi'));
+	let current = externalIccid();
+	let latest = getJob();
+	if (!imsi || current != iccid || latest.phase != job.phase || latest.updated != job.updated)
+		return { ok: false, error: 'imsi_unavailable' };
+	return { ok: true, imsi };
 }
 
 function queue(action, input) {
@@ -230,13 +282,14 @@ function worker() {
 }
 
 if (ARGV[0] == 'list') {
-	reply({ card_info: { full_eid: false }, profiles: {}, job: {}, download: { activation_code: '', trust_profile: '' }, enable: { iccid: 'iccid' } });
+	reply({ card_info: { full_eid: false }, profiles: {}, profile_imsi: { iccid: '' }, job: {}, download: { activation_code: '', trust_profile: '' }, enable: { iccid: 'iccid' } });
 } else if (ARGV[0] == 'worker') {
 	worker();
 } else if (ARGV[0] == 'call') {
 	switch (ARGV[1]) {
 	case 'card_info': reply(cardInfo(parse(fs.stdin.read('line')).full_eid === true)); break;
 	case 'profiles': reply(profileStatus()); break;
+	case 'profile_imsi': reply(profileImsi(parse(fs.stdin.read('line')).iccid)); break;
 	case 'job': reply(getJob()); break;
 	case 'download':
 	case 'enable': reply(queue(ARGV[1], parse(fs.stdin.read('line')))); break;

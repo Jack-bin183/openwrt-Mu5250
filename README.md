@@ -141,6 +141,8 @@ LuCI 的「蜂窩與基帶 → eUICC」可查看外部卡槽的 Profile、用 LP
 
 「卡片資訊」顯示 EID、韌體與 RSP 版本、卡片回報的驗證及簽章 CI 金鑰識別碼，以及卡片提供的認證與服務地址。EID 預設只顯示末四碼。製造商依 [Osmocom EUM 目錄](https://euicc-manual.osmocom.org/docs/pki/eum/) 的已知 EID 前綴識別，查無資料時顯示未知。
 
+每筆 Profile 的「詳細資料」顯示完整 ICCID、名稱、電信業者、類型、狀態，以及卡片回報的暱稱和 ISD-P AID。已啟用的 Profile 可從外部卡槽讀取 IMSI，停用項目會顯示可讀取的條件。列表只顯示 ICCID 末四碼。
+
 「匯入 QR 圖片」支援 8 MiB 以內的 PNG、JPEG 和 WebP。瀏覽器用 [jsQR](https://github.com/cozmo/jsQR) 在本機解析，並將 LPA 啟用碼填入表單。點選下載才會發送啟用碼給後端。jsQR 授權見 [Apache 2.0](./LICENSES/jsQR-1.4.0.txt)。
 
 後端的 LPAC、libqmi、cURL 和各自補丁遵循各原始元件的授權。OpenWrt 來源壓縮檔與校驗值在建置腳本中固定。
