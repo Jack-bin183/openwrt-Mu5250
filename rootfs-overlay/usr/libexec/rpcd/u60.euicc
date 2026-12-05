@@ -11,6 +11,31 @@ const REQUEST = RUNDIR + '/request.json';
 const INPUT = RUNDIR + '/activation';
 const LOCK = RUNDIR + '/lock';
 const TIMEOUT = 240;
+// Verified EID issuer prefixes from the Osmocom EUM directory.
+const EUM_BY_PREFIX = {
+	'89033023': 'Thales (Gemalto)',
+	'89033024': 'IDEMIA (Oberthur)',
+	'89033085': 'Kigen',
+	'89034011': 'Valid',
+	'89041030': 'STMicroelectronics',
+	'89043051': 'NXP',
+	'89043052': 'NXP',
+	'89044045': 'Kigen',
+	'89044047': 'Truphone',
+	'89049032': 'Giesecke+Devrient',
+	'89049038': 'Giesecke+Devrient',
+	'89049044': 'sysmocom',
+	'89086001': 'Hengbao'
+};
+const CI_BY_KEY = {
+	'81370f5125d0b1d408d4c3b232e6d25e795bebfb': 'GSMA RSP2 Root CI1 (DigiCert)',
+	'4c27967ad20c14b391e9601e41e604ad57c0222f': 'OISTE GSMA CI G1 (WISeKey)',
+	'148030fc246c02ff222106125a8d6bda990afbe9': 'Taier eSIM Root CA',
+	'16b5d16048e3ea02bd4b606e5f77a4bf20808d83': 'China Unicom eSIM Root CA',
+	'cdf6d1c0a7b07f98a861b6e378b82f648d99663e': 'China Mobile eSIM Root CA',
+	'd3ef83fc503f9c6ec4b7f6ae055b7f1373d4ab1e': 'China Telecom eSIM Root CA',
+	'16704b7f351e3607f18c4b70005c3a003dfd414a': 'Entrust eSIM Certification Authority'
+};
 
 function parse(input) {
 	try { return json(input || '{}') || {}; }
@@ -89,6 +114,52 @@ function ready() {
 	return fs.access(LPA, 'x') && system(LPA + ' --available') == 0;
 }
 
+function cardText(value) {
+	return type(value) == 'string' ? substr(value, 0, 160) : '';
+}
+
+function ciKeys(values) {
+	let keys = [];
+	if (type(values) == 'array') {
+		for (let value in values) {
+			let id = lc(cardText(value));
+			if (match(id, /^([0-9a-f]{2}){10,32}$/))
+				push(keys, { id, name: CI_BY_KEY[id] || '' });
+		}
+	}
+	return keys;
+}
+
+function cardInfo(fullEid) {
+	if (!ready()) return { ok: false, error: 'backend_missing' };
+	let phase = getJob().phase;
+	if (phase == 'running' || phase == 'queued') return { ok: false, error: 'busy' };
+	let result = runLpa('chip info', 20);
+	if (!result.ok) return result;
+	let data = result.data || {};
+	let eid = cardText(data.eidValue);
+	if (!match(eid, /^[0-9]{32}$/)) return { ok: false, error: 'card_unavailable' };
+	let info = data.EUICCInfo2 || {};
+	let addresses = data.EuiccConfiguredAddresses || {};
+	let prefix = substr(eid, 0, 8);
+	return {
+		ok: true,
+		eid: fullEid ? eid : '',
+		eid_tail: substr(eid, -4),
+		issuer_prefix: prefix,
+		manufacturer: EUM_BY_PREFIX[prefix] || '',
+		firmware: cardText(info.euiccFirmwareVer),
+		rsp_version: cardText(info.svn),
+		profile_version: cardText(info.profileVersion),
+		platform: cardText(info.certificationDataObject?.platformLabel),
+		sas_accreditation: cardText(info.sasAcreditationNumber),
+		default_smdp: cardText(addresses.defaultDpAddress),
+		root_smds: cardText(addresses.rootDsAddress),
+		ci_verification: ciKeys(info.euiccCiPKIdListForVerification),
+		ci_signing: ciKeys(info.euiccCiPKIdListForSigning)
+	};
+}
+
 function profileStatus() {
 	if (!ready()) return { ok: false, error: 'backend_missing' };
 	let phase = getJob().phase;
@@ -159,11 +230,12 @@ function worker() {
 }
 
 if (ARGV[0] == 'list') {
-	reply({ profiles: {}, job: {}, download: { activation_code: '', trust_profile: '' }, enable: { iccid: 'iccid' } });
+	reply({ card_info: { full_eid: false }, profiles: {}, job: {}, download: { activation_code: '', trust_profile: '' }, enable: { iccid: 'iccid' } });
 } else if (ARGV[0] == 'worker') {
 	worker();
 } else if (ARGV[0] == 'call') {
 	switch (ARGV[1]) {
+	case 'card_info': reply(cardInfo(parse(fs.stdin.read('line')).full_eid === true)); break;
 	case 'profiles': reply(profileStatus()); break;
 	case 'job': reply(getJob()); break;
 	case 'download':

@@ -139,6 +139,10 @@ LuCI 的「蜂窩與基帶 → eUICC」可查看外部卡槽的 Profile、用 LP
 
 下載前可依發卡方選擇 SM-DP+ 的 TLS 憑證組。預設使用 GSMA 消費型根憑證（DigiCert、WISeKey）與系統公用 CA；也可單獨使用中國 eSIM CI（泰爾、中國移動、中國聯通）、Entrust eSIM CI 或系統公用 CA。附帶的正式根憑證來自 [Osmocom CI 目錄](https://euicc-manual.osmocom.org/docs/pki/ci/)。所有選項都驗證伺服器名稱及憑證鏈。eUICC 卡片本身支援的 CI 仍由卡片決定。
 
+「卡片資訊」顯示 EID、韌體與 RSP 版本、卡片回報的驗證及簽章 CI 金鑰識別碼，以及卡片提供的認證與服務地址。EID 預設只顯示末四碼。製造商依 [Osmocom EUM 目錄](https://euicc-manual.osmocom.org/docs/pki/eum/) 的已知 EID 前綴識別，查無資料時顯示未知。
+
+「匯入 QR 圖片」支援 8 MiB 以內的 PNG、JPEG 和 WebP。瀏覽器用 [jsQR](https://github.com/cozmo/jsQR) 在本機解析，並將 LPA 啟用碼填入表單。點選下載才會發送啟用碼給後端。jsQR 授權見 [Apache 2.0](./LICENSES/jsQR-1.4.0.txt)。
+
 後端的 LPAC、libqmi、cURL 和各自補丁遵循各原始元件的授權。OpenWrt 來源壓縮檔與校驗值在建置腳本中固定。
 
 ### 5. 双系统切换与无损卸载还原

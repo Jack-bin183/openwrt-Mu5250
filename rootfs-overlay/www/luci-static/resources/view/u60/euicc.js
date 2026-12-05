@@ -6,6 +6,7 @@
 'require dom';
 
 var profiles = rpc.declare({ object: 'u60.euicc', method: 'profiles', expect: { '': {} } });
+var cardInfo = rpc.declare({ object: 'u60.euicc', method: 'card_info', params: [ 'full_eid' ], expect: { '': {} } });
 var job = rpc.declare({ object: 'u60.euicc', method: 'job', expect: { '': {} } });
 var download = rpc.declare({ object: 'u60.euicc', method: 'download', params: [ 'activation_code', 'trust_profile' ], expect: { '': {} } });
 var enable = rpc.declare({ object: 'u60.euicc', method: 'enable', params: [ 'iccid' ], expect: { '': {} } });
@@ -30,11 +31,54 @@ function errorText(key) {
 	}[key] || t('The operation failed.', '操作失敗。');
 }
 
+var LPA_CODE = /^LPA:1\$[A-Za-z0-9.-]{1,253}\$[A-Za-z0-9-]{1,120}(\$[A-Za-z0-9.-]{0,80}){0,2}$/;
+
+function decodeActivationImage(file) {
+	if (file.size === 0 || file.size > 8 * 1024 * 1024 ||
+	    !/^image\/(png|jpeg|webp)$/.test(file.type))
+		return Promise.reject(new Error('invalid_image'));
+
+	return L.require('u60.jsqr').then(function(decoder) {
+		return createImageBitmap(file).then(function(bitmap) {
+			try {
+				var canvas = document.createElement('canvas');
+				var scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+				canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+				canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+				var context = canvas.getContext('2d', { willReadFrequently: true });
+				context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+				var pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+				var qr = decoder.decode(pixels.data, pixels.width, pixels.height);
+				var code = qr ? qr.data.trim() : '';
+				if (!LPA_CODE.test(code)) throw new Error('not_lpa');
+				return code;
+			} finally {
+				bitmap.close();
+			}
+		});
+	});
+}
+
+function cardRow(label, value) {
+	return E('tr', { 'class': 'tr' }, [
+		E('th', { 'class': 'th', 'scope': 'row' }, [ label ]),
+		E('td', { 'class': 'td' }, [ value || '—' ])
+	]);
+}
+
+function keyList(keys) {
+	if (!keys || !keys.length) return '';
+	return E('ul', {}, keys.map(function(key) {
+		return E('li', {}, [ key.name ? key.name + ' · ' : '', E('code', {}, [ key.id ]) ]);
+	}));
+}
+
 return view.extend({
 	load: function() {
 		return Promise.all([
 			L.resolveDefault(profiles(), { ok: false }),
-			L.resolveDefault(job(), { phase: 'idle' })
+			L.resolveDefault(job(), { phase: 'idle' }),
+			L.resolveDefault(cardInfo(false), { ok: false })
 		]);
 	},
 
@@ -46,6 +90,54 @@ return view.extend({
 		this.list.querySelectorAll('button').forEach(function(el) {
 			el.disabled = busy;
 		});
+	},
+
+	renderCard: function(result) {
+		var self = this;
+		var heading = E('h3', {}, [ t('Card information', '卡片資訊') ]);
+		if (!result.ok) {
+			dom.content(this.card, [ heading, E('p', {}, [ errorText(result.error) ]) ]);
+			return;
+		}
+		var masked = '•••• ' + result.eid_tail;
+		var eid = E('code', { 'id': 'u60-euicc-eid' }, [ masked ]);
+		var feedback = E('span', { 'aria-live': 'polite' });
+		var reveal = E('button', { 'type': 'button', 'class': 'cbi-button', 'click': function() {
+			if (eid.textContent !== masked) {
+				eid.textContent = masked;
+				reveal.textContent = t('Show EID', '顯示 EID');
+				return;
+			}
+			if (self.busy) return;
+			reveal.disabled = true;
+			feedback.textContent = '';
+			return cardInfo(true).then(function(full) {
+				if (!full.ok || !/^[0-9]{32}$/.test(full.eid)) {
+					feedback.textContent = errorText(full.error);
+					return;
+				}
+				eid.textContent = full.eid;
+				reveal.textContent = t('Hide EID', '隱藏 EID');
+			}).catch(function() {
+				feedback.textContent = errorText();
+			}).finally(function() { reveal.disabled = false; });
+		} }, [ t('Show EID', '顯示 EID') ]);
+		var detailRows = [
+			cardRow(t('Manufacturer (EID directory)', '製造商（依 EID 目錄）'),
+				result.manufacturer || t('Unknown manufacturer', '未知製造商')),
+			cardRow('EID', E('span', {}, [ eid, ' ', reveal, ' ', feedback ])),
+			cardRow(t('EID prefix', 'EID 前綴'), result.issuer_prefix),
+			cardRow(t('Firmware version', '韌體版本'), result.firmware),
+			cardRow(t('RSP version', 'RSP 版本'), result.rsp_version),
+			cardRow(t('Profile version', 'Profile 版本'), result.profile_version),
+			cardRow(t('Card verification CI keys', '卡片驗證用 CI 金鑰'), keyList(result.ci_verification)),
+			cardRow(t('Card signing CI keys', '卡片簽章用 CI 金鑰'), keyList(result.ci_signing))
+		];
+		if (result.platform) detailRows.push(cardRow(t('Certified platform', '認證平台'), result.platform));
+		if (result.sas_accreditation) detailRows.push(cardRow(t('SAS accreditation', 'SAS 認證編號'), result.sas_accreditation));
+		if (result.default_smdp) detailRows.push(cardRow(t('Default SM-DP+', '預設 SM-DP+'), result.default_smdp));
+		if (result.root_smds) detailRows.push(cardRow(t('Root SM-DS', '根 SM-DS'), result.root_smds));
+		dom.content(this.card, [ heading, E('table', { 'class': 'table' }, E('tbody', {}, detailRows)) ]);
 	},
 
 	renderProfiles: function(result) {
@@ -85,9 +177,11 @@ return view.extend({
 
 	refresh: function() {
 		var self = this;
-		return L.resolveDefault(profiles(), { ok: false }).then(function(result) {
-			self.renderProfiles(result);
-		});
+		return Promise.all([ L.resolveDefault(profiles(), { ok: false }), L.resolveDefault(cardInfo(false), { ok: false }) ])
+			.then(function(results) {
+				self.renderProfiles(results[0]);
+				self.renderCard(results[1]);
+			});
 	},
 
 	showJob: function(state) {
@@ -145,6 +239,7 @@ return view.extend({
 	render: function(data) {
 		var self = this;
 		this.writable = L.hasViewPermission();
+		this.card = E('div', { 'class': 'cbi-section' });
 		this.list = E('div');
 		this.actions = E('div', { 'class': 'cbi-section' });
 		this.status = E('p', { 'aria-live': 'polite' });
@@ -153,12 +248,41 @@ return view.extend({
 				'type': 'password', 'id': 'u60-euicc-activation', 'class': 'cbi-input-password',
 				'maxlength': 512, 'autocomplete': 'off', 'spellcheck': 'false'
 			});
+			var showCode = E('button', { 'type': 'button', 'class': 'cbi-button', 'click': function() {
+				var reveal = activation.type === 'password';
+				activation.type = reveal ? 'text' : 'password';
+				showCode.textContent = reveal ? t('Hide activation code', '隱藏啟用碼') :
+					t('Show activation code', '顯示啟用碼');
+			} }, [ t('Show activation code', '顯示啟用碼') ]);
 			var trust = E('select', { 'id': 'u60-euicc-trust', 'class': 'cbi-input-select' }, [
 				E('option', { 'value': 'gsma' }, [ t('GSMA and system CAs (default)', 'GSMA 通用 CI ＋ 系統 CA（預設）') ]),
 				E('option', { 'value': 'china' }, [ t('China eSIM CIs', '中國 eSIM CI') ]),
 				E('option', { 'value': 'entrust' }, [ t('Entrust eSIM CI', 'Entrust eSIM CI') ]),
 				E('option', { 'value': 'system' }, [ t('System public CAs', '系統公用 CA') ])
 			]);
+			var importStatus = E('span', { 'aria-live': 'polite' });
+			var importCount = 0;
+			var qrInput = E('input', {
+				'type': 'file', 'id': 'u60-euicc-qr', 'accept': 'image/png,image/jpeg,image/webp'
+			});
+			qrInput.addEventListener('change', function() {
+				var file = qrInput.files[0];
+				qrInput.value = '';
+				if (!file || self.busy) return;
+				var request = ++importCount;
+				var original = activation.value;
+				importStatus.textContent = t('Reading QR image…', '正在解析 QR 圖片…');
+				return decodeActivationImage(file).then(function(code) {
+					if (request !== importCount || self.busy || activation.value !== original) return;
+					activation.value = code;
+					importStatus.textContent = t('LPA code filled in. Review it before downloading.', '已填入 LPA 啟用碼，可確認後下載。');
+				}).catch(function(error) {
+					if (request !== importCount || self.busy) return;
+					importStatus.textContent = error.message === 'invalid_image' ?
+						t('Choose a PNG, JPEG or WebP image up to 8 MiB.', '請選擇 8 MiB 以內的 PNG、JPEG 或 WebP 圖片。') :
+						t('Could not read an eSIM activation QR code.', '無法讀取 eSIM 啟用 QR Code。');
+				});
+			});
 			var submit = E('button', { 'type': 'button', 'class': 'cbi-button cbi-button-apply', 'click': function() {
 				if (!activation.value.trim()) {
 					self.status.textContent = errorText('invalid_input');
@@ -166,15 +290,25 @@ return view.extend({
 					return;
 				}
 				return self.start(function(code) { return download(code, trust.value); },
-					activation.value.trim(), function() { activation.value = ''; });
+					activation.value.trim(), function() {
+						activation.value = '';
+						activation.type = 'password';
+						showCode.textContent = t('Show activation code', '顯示啟用碼');
+						importStatus.textContent = '';
+					});
 			} }, [ t('Download and install', '下載並安裝') ]);
 			dom.content(this.actions, [
 				E('label', { 'for': 'u60-euicc-activation' }, [ t('LPA activation code', 'LPA 啟用碼') ]),
-				' ', activation, ' ',
+				' ', activation, ' ', showCode, ' ',
 				E('label', { 'for': 'u60-euicc-trust' }, [ t('Server certificate group', '伺服器憑證組') ]),
-				' ', trust, ' ', submit
+				' ', trust, ' ', submit,
+				E('div', {}, [
+					E('label', { 'for': 'u60-euicc-qr' }, [ t('Import QR image', '匯入 QR 圖片') ]),
+					' ', qrInput, ' ', importStatus
+				])
 			]);
 		}
+		this.renderCard(data[2]);
 		this.renderProfiles(data[0]);
 		this.showJob(data[1]);
 		var current = JSON.stringify(data[1]);
@@ -190,6 +324,7 @@ return view.extend({
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, [ t('eUICC management', 'eUICC 管理') ]),
+			this.card,
 			E('div', { 'class': 'cbi-section' }, this.list),
 			this.actions,
 			this.status
