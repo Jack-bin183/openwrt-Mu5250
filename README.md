@@ -120,7 +120,28 @@ cd openwrt-Mu5250
 - **5G VoNR / VoLTE 网页电话**：`https://192.168.0.1/cgi-bin/luci/admin/modem/voice`
 - **SSH 登录**：`ssh root@192.168.0.1`（密码为安装时设置的密码，未输入则默认为 `admin`）
 
-### 4. 双系统切换与无损卸载还原
+### 4. 安裝外插實體 eUICC 後端
+
+完成本專案的 OpenWrt 25.12.6 建置後，使用同一棵工具鏈建置選用的後端。
+
+```bash
+OPENWRT_DIR=./build/work/openwrt bash scripts/build-euicc.sh
+```
+
+將 `dist/u60-euicc-backend.tar.gz` 傳至裝置 `/tmp`，在 OpenWrt 安裝。
+
+```sh
+tar -xzf /tmp/u60-euicc-backend.tar.gz -C /
+u60-euicc --available && u60-euicc profile list
+```
+
+LuCI 的「蜂窩與基帶 → eUICC」可查看外部卡槽的 Profile、用 LPA 啟用碼下載，以及選擇要啟用的 Profile。下載完成後可確認清單，再啟用新 Profile。透過 Wi-Fi 中繼連線時，路由器的 IPv4 預設出口為 `wlan0` 才會綁定中繼下載。
+
+下載前可依發卡方選擇 SM-DP+ 的 TLS 憑證組。預設使用 GSMA 消費型根憑證（DigiCert、WISeKey）與系統公用 CA；也可單獨使用中國 eSIM CI（泰爾、中國移動、中國聯通）、Entrust eSIM CI 或系統公用 CA。附帶的正式根憑證來自 [Osmocom CI 目錄](https://euicc-manual.osmocom.org/docs/pki/ci/)。所有選項都驗證伺服器名稱及憑證鏈。eUICC 卡片本身支援的 CI 仍由卡片決定。
+
+後端的 LPAC、libqmi、cURL 和各自補丁遵循各原始元件的授權。OpenWrt 來源壓縮檔與校驗值在建置腳本中固定。
+
+### 5. 双系统切换与无损卸载还原
 - **切换回中兴原厂系统**：长按小屏电源键点击 **【切回原厂系统】**，或终端执行 `u60-bootctl stock && reboot`
 - **从原厂切回 OpenWrt**：在原厂系统长按电源键点击小屏底部的 **【重启至 OpenWrt】**，或原厂 WebSSH 执行 `/data/openwrt-custom/bin/u60-bootctl persistent && reboot`
 - **彻底卸载并还原出厂引导与基带参数**：

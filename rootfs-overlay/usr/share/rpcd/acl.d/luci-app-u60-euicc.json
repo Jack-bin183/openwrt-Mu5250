@@ -1,0 +1,11 @@
+{
+	"luci-app-u60-euicc": {
+		"description": "Read and manage profiles on the external eUICC",
+		"read": {
+			"ubus": { "u60.euicc": [ "profiles", "job" ] }
+		},
+		"write": {
+			"ubus": { "u60.euicc": [ "download", "enable" ] }
+		}
+	}
+}

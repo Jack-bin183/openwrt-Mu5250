@@ -1,0 +1,173 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import * as fs from 'fs';
+
+const LPA = '/usr/sbin/u60-euicc';
+const DIRECT = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /usr/libexec/u60-qmi-diag run-direct ';
+const RUNDIR = '/var/run/u60-euicc-ui';
+const JOB = RUNDIR + '/job.json';
+const REQUEST = RUNDIR + '/request.json';
+const INPUT = RUNDIR + '/activation';
+const LOCK = RUNDIR + '/lock';
+const TIMEOUT = 240;
+
+function parse(input) {
+	try { return json(input || '{}') || {}; }
+	catch (e) { return {}; }
+}
+
+function reply(result) {
+	print(sprintf('%J\n', result));
+}
+
+function writePrivate(path, data) {
+	let temp = path + '.tmp.' + fs.readlink('/proc/self');
+	let f = fs.open(temp, 'w', 0600);
+	let count = f?.write(data);
+	let closed = f?.close();
+	if (count == length(data) && closed && fs.rename(temp, path))
+		return true;
+	fs.unlink(temp);
+	return false;
+}
+
+function getJob() {
+	let job = parse(fs.readfile(JOB));
+	if ((job.phase == 'queued' || job.phase == 'running') &&
+	    time() - (job.updated || 0) > TIMEOUT + 20)
+		return { phase: 'error', error: 'timeout', action: job.action };
+	return job.phase ? job : { phase: 'idle' };
+}
+
+function saveJob(phase, action, error) {
+	return writePrivate(JOB, sprintf('%J\n', { phase, action, error, updated: time() }));
+}
+
+function validTrust(profile) {
+	return profile == 'gsma' || profile == 'china' || profile == 'entrust' || profile == 'system';
+}
+
+function downloadPrefix(profile) {
+	let routes = fs.popen('ip -4 route show default', 'r');
+	let primary = routes?.read('line') || '';
+	routes?.close();
+	let interface = match(primary, /\bdev\s+(\S+)/);
+	let wisp = interface?.[1] == 'wlan0' ? 'export LPAC_HTTP_INTERFACE=if!wlan0; ' : '';
+	return 'unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY LPAC_HTTP_INTERFACE; ' +
+		'export LPAC_CA_PROFILE=' + profile + '; ' + wisp;
+}
+
+function runLpa(command, limit, trust) {
+	let env = trust ? downloadPrefix(trust) : '';
+	let runner = trust && fs.access('/usr/libexec/u60-qmi-diag', 'x') ? DIRECT : '';
+	let handle = fs.popen(env + 'timeout ' + limit + ' ' + runner + LPA + ' ' + command + ' 2>/dev/null', 'r');
+	if (!handle)
+		return { ok: false, error: 'lpac_failed' };
+	let output = handle.read('all') || '';
+	let status = handle.close();
+	let result = {};
+	for (let line in split(output, /\r?\n/)) {
+		let row = parse(line);
+		if (row.type == 'lpa' && type(row.payload) == 'object')
+			result = row.payload;
+	}
+	if (status == 0 && result.code === 0)
+		return { ok: true, data: result.data };
+	if (status == 78) return { ok: false, error: 'trust_unavailable' };
+	let stages = {
+		euicc_init: 'card_unavailable',
+		es9p_initiate_authentication: 'server_connection',
+		es9p_authenticate_client: 'server_rejected',
+		es9p_get_bound_profile_package: 'server_rejected',
+		es10b_load_bound_profile_package: 'card_install'
+	};
+	return { ok: false, error: status == 124 ? 'timeout' : (stages[result.message] || 'lpac_failed') };
+}
+
+function ready() {
+	return fs.access(LPA, 'x') && system(LPA + ' --available') == 0;
+}
+
+function profileStatus() {
+	if (!ready()) return { ok: false, error: 'backend_missing' };
+	let phase = getJob().phase;
+	if (phase == 'running' || phase == 'queued')
+		return { ok: false, error: 'busy' };
+	let result = runLpa('profile list', 16);
+	if (!result.ok) return result;
+	if (type(result.data) != 'array') return { ok: false, error: 'lpac_failed' };
+	return {
+		ok: true,
+		profiles: map(filter(result.data, p => match('' + (p.iccid || ''), /^[0-9]{18,22}$/)), p => ({
+			id: p.iccid,
+			label: substr('' + (p.profileNickname || p.profileName || p.serviceProviderName || ''), 0, 120),
+			enabled: lc(p.profileState || '') == 'enabled'
+		}))
+	};
+}
+
+function queue(action, input) {
+	if (!ready()) return { ok: false, error: 'backend_missing' };
+	let trust = input.trust_profile || 'gsma';
+	if (action == 'download' && !validTrust(trust))
+		return { ok: false, error: 'invalid_trust' };
+	let value = action == 'download' ? trim('' + (input.activation_code || '')) : ('' + (input.iccid || ''));
+	if (action == 'download' ?
+	    !match(value, /^LPA:1\$[A-Za-z0-9.-]{1,253}\$[A-Za-z0-9-]{1,120}(\$[A-Za-z0-9.-]{0,80}){0,2}$/) :
+	    !match(value, /^[0-9]{18,22}$/))
+		return { ok: false, error: 'invalid_input' };
+
+	fs.mkdir(RUNDIR, 0700);
+	let lock = fs.open(LOCK, 'a', 0600);
+	if (!lock) return { ok: false, error: 'job_failed' };
+	if (!lock.lock('xn')) {
+		lock.close();
+		return { ok: false, error: 'busy' };
+	}
+	let phase = getJob().phase;
+	if (phase == 'queued' || phase == 'running') {
+		lock.close();
+		return { ok: false, error: 'busy' };
+	}
+	let request = { action, iccid: action == 'download' ? '' : value, trust };
+	let written = (action != 'download' || writePrivate(INPUT, value + '\n')) &&
+		writePrivate(REQUEST, sprintf('%J\n', request)) && saveJob('queued', action, '');
+	lock.close();
+	if (written && system('(trap "" HUP; exec /usr/libexec/rpcd/u60.euicc worker </dev/null >/dev/null 2>&1) &') == 0)
+		return { ok: true };
+
+	fs.unlink(INPUT);
+	fs.unlink(REQUEST);
+	saveJob('error', action, 'job_failed');
+	return { ok: false, error: 'job_failed' };
+}
+
+function worker() {
+	let request = parse(fs.readfile(REQUEST));
+	fs.unlink(REQUEST);
+	let action = request.action;
+	let trust = request.trust || 'gsma';
+	if (action == 'download' ? !validTrust(trust) :
+	    action != 'enable' || !match('' + (request.iccid || ''), /^[0-9]{18,22}$/))
+		return;
+	saveJob('running', action, '');
+	let result = action == 'download' ? runLpa('profile download -A < ' + INPUT, TIMEOUT, trust) :
+		runLpa('profile enable ' + request.iccid, TIMEOUT);
+	fs.unlink(INPUT);
+	saveJob(result.ok ? 'done' : 'error', action, result.error || '');
+}
+
+if (ARGV[0] == 'list') {
+	reply({ profiles: {}, job: {}, download: { activation_code: '', trust_profile: '' }, enable: { iccid: 'iccid' } });
+} else if (ARGV[0] == 'worker') {
+	worker();
+} else if (ARGV[0] == 'call') {
+	switch (ARGV[1]) {
+	case 'profiles': reply(profileStatus()); break;
+	case 'job': reply(getJob()); break;
+	case 'download':
+	case 'enable': reply(queue(ARGV[1], parse(fs.stdin.read('line')))); break;
+	default: reply({ ok: false, error: 'invalid_method' });
+	}
+}

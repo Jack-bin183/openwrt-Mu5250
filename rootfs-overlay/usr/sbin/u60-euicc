@@ -1,0 +1,30 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+base=/data/openwrt-custom/state/lpac-qrtr-2.3.0
+binary="$base/bin/lpac"
+system_ca=/etc/ssl/certs/ca-certificates.crt
+
+if [ "${1:-}" = "--available" ]; then
+    [ -x "$binary" ]
+    exit $?
+fi
+[ -x "$binary" ] || exit 127
+case "${LPAC_CA_PROFILE:-gsma}" in
+    gsma)
+        [ -r "$system_ca" ] && [ -r "$base/trust/gsma.pem" ] || exit 78
+        umask 077
+        ca=$(mktemp /tmp/u60-euicc-ca.XXXXXX) || exit 1
+        trap 'rm -f "$ca"' EXIT
+        trap 'exit 130' INT HUP TERM
+        cat "$system_ca" "$base/trust/gsma.pem" > "$ca" || exit 1
+        ;;
+    china) ca="$base/trust/china.pem" ;;
+    entrust) ca="$base/trust/entrust.pem" ;;
+    system) ca="$system_ca" ;;
+    *) exit 64 ;;
+esac
+[ -r "$ca" ] || exit 78
+export LPAC_APDU=qmi_qrtr LPAC_APDU_QMI_UIM_SLOT=1 LPAC_HTTP=curl
+export LPAC_HTTP_TRUST_STORE="$ca" LD_LIBRARY_PATH="$base/lib/lpac"
+unset LPAC_CUSTOM_ISD_R_AID LPAC_APDU_DEBUG LPAC_HTTP_DEBUG
+flock -w 12 /tmp/u60-euicc.lock "$binary" "$@"

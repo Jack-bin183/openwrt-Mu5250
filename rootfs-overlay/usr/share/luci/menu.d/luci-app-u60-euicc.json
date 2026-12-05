@@ -1,0 +1,8 @@
+{
+	"admin/modem/euicc": {
+		"title": "eUICC",
+		"order": 5,
+		"action": { "type": "view", "path": "u60/euicc" },
+		"depends": { "acl": [ "luci-app-u60-euicc" ] }
+	}
+}
