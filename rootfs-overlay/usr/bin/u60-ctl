@@ -13,6 +13,7 @@ const LOCK_STATE    = '/data/openwrt-custom/state/modem-lock.json';
 const ORIG_IMEI     = '/data/openwrt-custom/state/original-imei.txt';
 const SMS_READ_FILE = '/data/openwrt-custom/state/sms_read.dat';
 const DISM_FILE     = '/data/openwrt-custom/state/dismissed_notifs.dat';
+const APN_CFG       = '/data/openwrt-custom/state/apn-cfg.json';
 const QMI_DIAG      = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /usr/libexec/u60-qmi-diag';
 
 function sh(cmd) {
@@ -181,7 +182,7 @@ function trigger_slow_refresh() {
 
 function spawn_detached(cmd_str, log_file) {
 	let lf = log_file || '/dev/null';
-	system(`(trap '' HUP PIPE; exec </dev/null >${lf} 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; ${cmd_str}) &`);
+	return system(`(trap '' HUP PIPE; exec </dev/null >${lf} 2>&1 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; ${cmd_str}) &`);
 }
 
 function csv_ensure_band(csv_raw, bnum) {
@@ -790,8 +791,8 @@ if (cmd == 'status') {
 		print(sprintf('%J\n', { ok: true, mode: 'manual', mcc, mnc }));
 	}
 } else if (cmd == 'apn-get') {
-	let cfg = json(fs.readfile('/data/openwrt-custom/state/apn-cfg.json') || '{}') || {};
-	let st = json(fs.readfile(STATE_JSON) || '{}') || {};
+	let cfg = safe_json_obj(fs.readfile(APN_CFG));
+	let st = safe_json_obj(fs.readfile(STATE_JSON));
 	let live_apn = st.modem?.dnn || '';
 	print(sprintf('%J\n', {
 		ok: true,
@@ -806,7 +807,11 @@ if (cmd == 'status') {
 	let raw = ARGV[1] || '';
 	let p = {};
 	if (substr(trim(raw), 0, 1) == '{') {
-		p = json(raw) || {};
+		try { p = json(raw); }
+		catch (e) {
+			print('{"ok":false,"error":"invalid_config"}\n');
+			exit(1);
+		}
 	} else {
 		p = {
 			mode: (raw == '' || lc(raw) == 'auto') ? 'auto' : 'manual',
@@ -817,17 +822,31 @@ if (cmd == 'status') {
 			password: ARGV[5] || null
 		};
 	}
-	let cur = json(fs.readfile('/data/openwrt-custom/state/apn-cfg.json') || '{}') || {};
+	fs.mkdir(fs.dirname(APN_CFG));
+	let lock = fs.open(APN_CFG + '.lock', 'a', 0600);
+	if (!lock || !lock.lock('xn')) {
+		print('{"ok":false,"error":"config_locked"}\n');
+		exit(1);
+	}
+
+	let cur = safe_json_obj(fs.readfile(APN_CFG));
 	let mode = lc(trim('' + (p.mode ?? cur.mode ?? 'auto')));
-	if (mode != 'manual') mode = 'auto';
-	let apn = replace(trim('' + (p.apn ?? cur.apn ?? '')), /[^A-Za-z0-9._-]/g, '');
-	apn = substr(apn, 0, 62);
-	if (mode == 'manual' && !length(apn)) mode = 'auto';
-	if (mode == 'auto') apn = '';
+	if (mode != 'manual' && mode != 'auto') {
+		print('{"ok":false,"error":"invalid_mode"}\n');
+		exit(1);
+	}
+	let apn = mode == 'manual' ? trim('' + (p.apn ?? cur.apn ?? '')) : '';
+	if (mode == 'manual' && !match(apn, /^[A-Za-z0-9._-]{1,62}$/)) {
+		print('{"ok":false,"error":"invalid_apn"}\n');
+		exit(1);
+	}
 
 	let pdp = uc(trim('' + (p.pdp_type ?? cur.pdp_type ?? 'IPV4V6')));
 	if (pdp == 'IPV4') pdp = 'IP';
-	if (pdp != 'IP' && pdp != 'IPV6' && pdp != 'IPV4V6') pdp = 'IPV4V6';
+	if (pdp != 'IP' && pdp != 'IPV6' && pdp != 'IPV4V6') {
+		print('{"ok":false,"error":"invalid_pdp_type"}\n');
+		exit(1);
+	}
 
 	let auth = uc(trim('' + (p.auth ?? cur.auth ?? 'NONE')));
 	if (auth != 'PAP' && auth != 'CHAP' && auth != 'BOTH') auth = 'NONE';
@@ -835,27 +854,41 @@ if (cmd == 'status') {
 	let username = replace(trim('' + (p.username ?? cur.username ?? '')), /[,'"\r\n]/g, '');
 	let password = replace(trim('' + (p.password ?? cur.password ?? '')), /[,'"\r\n]/g, '');
 
-	fs.mkdir('/data/openwrt-custom/state');
 	let next_cfg = { mode, apn, pdp_type: pdp, auth, username, password };
-	fs.writefile('/data/openwrt-custom/state/apn-cfg.json.tmp', sprintf('%J\n', next_cfg));
-	fs.rename('/data/openwrt-custom/state/apn-cfg.json.tmp', '/data/openwrt-custom/state/apn-cfg.json');
-
-	let prof_apn = apn;
-	if (mode == 'auto') {
-		let st = json(fs.readfile(STATE_JSON) || '{}') || {};
-		let mcc = '' + (st.modem?.mcc || '');
-		let mnc = int(st.modem?.mnc ?? -1);
-		if (mcc == '460') {
-			if (mnc == 0 || mnc == 2 || mnc == 4 || mnc == 7 || mnc == 8 || mnc == 13 || mnc == 20) prof_apn = 'cmnet';
-			else if (mnc == 1 || mnc == 6 || mnc == 9 || mnc == 10) prof_apn = '3gnet';
-			else if (mnc == 3 || mnc == 5 || mnc == 11 || mnc == 12) prof_apn = 'ctnet';
-			else if (mnc == 15) prof_apn = 'cbnet';
-		}
+	let unchanged = true;
+	for (let key in keys(next_cfg)) {
+		if (next_cfg[key] !== cur[key]) unchanged = false;
 	}
-	sh(`qmicli -d qrtr://3 --wds-modify-profile=${sq(`3gpp,1,apn=${prof_apn},pdp-type=${pdp},auth=${auth},username=${username},password=${password}`)}`);
-	spawn_detached(`[ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart >/dev/null 2>&1; sleep 2; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-apn.log');
-	trigger_slow_refresh();
-	print(sprintf('%J\n', { ok: true, ...next_cfg }));
+	let apply = 'unchanged';
+	if (!unchanged) {
+		let tmp = `${APN_CFG}.tmp.${MY_PID}`;
+		let contents = sprintf('%J\n', next_cfg);
+		let file = fs.open(tmp, 'w', 0600);
+		let wrote = file?.write(contents);
+		let closed = file?.close();
+		if (wrote != length(contents) || !closed || !fs.rename(tmp, APN_CFG)) {
+			fs.unlink(tmp);
+			print('{"ok":false,"error":"config_write_failed"}\n');
+			exit(1);
+		}
+
+		// u60-5g applies the saved settings for the selected subscription.
+		let mobile_enabled = !fs.stat('/data/openwrt-custom/state/mobile-data.disabled') &&
+			!fs.stat('/data/openwrt-custom/state/airplane-mode.enabled');
+		apply = mobile_enabled ? 'pending' : 'deferred';
+		if (mobile_enabled &&
+			spawn_detached(`flock -w 30 /tmp/u60-apn-apply.lock sh -c '
+				[ ! -f /data/openwrt-custom/state/mobile-data.disabled ] &&
+				[ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] &&
+				/etc/init.d/u60-5g restart
+			'`, '/tmp/u60-apn.log') != 0) {
+			print('{"ok":false,"saved":true,"error":"reconnect_failed"}\n');
+			exit(1);
+		}
+		trigger_slow_refresh();
+	}
+	lock.close();
+	print(sprintf('%J\n', { ok: true, mode, apn, pdp_type: pdp, auth, username, apply }));
 } else if (cmd == 'set-bands') {
 	let lte = replace(ARGV[1] || 'keep', /[^0-9,a-zA-Z_-]/g, '');
 	let sa  = replace(ARGV[2] || 'keep', /[^0-9,a-zA-Z_-]/g, '');

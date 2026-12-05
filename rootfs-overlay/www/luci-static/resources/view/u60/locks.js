@@ -140,7 +140,95 @@ return view.extend({
 	},
 
 	load: function() {
-		return this.fetchState();
+		return Promise.all([
+			this.fetchState(),
+			L.resolveDefault(fs.exec('/usr/bin/u60-ctl', [ 'apn-get' ]).then(function(res) {
+				var config = JSON.parse(res.stdout || '{}');
+				return res.code === 0 && config.ok ? config : null;
+			}), null)
+		]);
+	},
+
+	buildApnSection: function(config) {
+		var section = E('div', { 'class': 'cbi-section u60-lk-sec' }, [
+			E('div', { 'class': 'u60-lk-sec-hdr' }, [
+				E('div', { 'class': 'u60-lk-sec-title' }, [ 'APN 接入点设置' ]),
+				E('span', { 'id': 'u60-apn-live' }, [ '当前 APN：' + ((config && config.live_apn) || '—') ])
+			])
+		]);
+		if (!config) {
+			section.appendChild(E('p', { 'class': 'u60-lk-sub' }, [ '无法读取 APN 设置，请刷新页面。' ]));
+			return section;
+		}
+
+		var writable = L.hasViewPermission();
+		var status = E('p', { 'class': 'u60-lk-sub', 'aria-live': 'polite' });
+		var mode = E('select', { 'class': 'cbi-input-select', 'id': 'u60-apn-mode' }, [
+			E('option', { 'value': 'auto' }, [ '自动' ]),
+			E('option', { 'value': 'manual' }, [ '手动' ])
+		]);
+		var apn = E('input', {
+			'class': 'cbi-input-text', 'id': 'u60-apn-name', 'type': 'text',
+			'maxlength': 62, 'autocomplete': 'off', 'value': config.apn || ''
+		});
+		var pdp = E('select', { 'class': 'cbi-input-select', 'id': 'u60-apn-pdp' }, [
+			E('option', { 'value': 'IPV4V6' }, [ 'IPv4 / IPv6' ]),
+			E('option', { 'value': 'IP' }, [ 'IPv4' ]),
+			E('option', { 'value': 'IPV6' }, [ 'IPv6' ])
+		]);
+		mode.value = config.mode === 'manual' ? 'manual' : 'auto';
+		pdp.value = config.pdp_type === 'IPV4' ? 'IP' : config.pdp_type;
+		if (!pdp.value) pdp.value = 'IPV4V6';
+
+		var save = E('button', {
+			'type': 'button', 'class': 'cbi-button cbi-button-apply', 'id': 'u60-apn-save'
+		}, [ '保存 APN' ]);
+		function setDisabled(saving) {
+			mode.disabled = pdp.disabled = save.disabled = saving || !writable;
+			apn.disabled = saving || !writable || mode.value !== 'manual';
+		}
+		mode.addEventListener('change', function() { setDisabled(false); });
+		setDisabled(false);
+
+		save.addEventListener('click', function() {
+			var request = {
+				mode: mode.value,
+				apn: mode.value === 'manual' ? apn.value.trim() : '',
+				pdp_type: pdp.value
+			};
+			if (request.mode === 'manual' && !/^[A-Za-z0-9._-]{1,62}$/.test(request.apn)) {
+				status.textContent = '请输入有效的手动 APN。';
+				apn.focus();
+				return;
+			}
+			setDisabled(true);
+			status.textContent = '正在保存…';
+			return fs.exec('/usr/bin/u60-ctl', [ 'apn-set', JSON.stringify(request) ]).then(function(res) {
+				var result = JSON.parse(res.stdout || '{}');
+				if (res.code !== 0 || !result.ok) {
+					status.textContent = result.saved ? 'APN 已保存，无法发起重新拨号。' :
+						result.error === 'config_locked' ? '另一项 APN 保存正在执行，请稍后重试。' : '无法保存 APN。';
+					return;
+				}
+				apn.value = result.apn || '';
+				status.textContent = {
+					pending: 'APN 已保存，正在重新拨号。',
+					deferred: 'APN 已保存，将在移动数据恢复后使用。',
+					unchanged: 'APN 设置没有变化。'
+				}[result.apply] || 'APN 已保存。';
+			}).catch(function() {
+				status.textContent = '无法保存 APN。';
+			}).finally(function() { setDisabled(false); });
+		});
+		function field(label, control) {
+			return E('label', {}, [ E('span', {}, [ label ]), control ]);
+		}
+		section.appendChild(E('div', { 'class': 'u60-form-grid' }, [
+			field('选择方式', mode), field('APN', apn), field('PDP 类型', pdp)
+		]));
+		if (writable) section.appendChild(E('div', {}, [ save ]));
+		section.appendChild(status);
+		return section;
 	},
 
 	buildHeroContent: function(st) {
@@ -412,6 +500,8 @@ return view.extend({
 	updateLiveRegions: function(st) {
 		var m = st.modem || {};
 		var hasIntSim = !!(m.has_internal_sim || st.has_internal_sim);
+		var liveApn = document.getElementById('u60-apn-live');
+		if (liveApn) liveApn.textContent = '当前 APN：' + (m.dnn || '—');
 
 		var h2El = document.getElementById('u60-lk-h2');
 		if (h2El) {
@@ -488,7 +578,8 @@ return view.extend({
 		});
 	},
 
-	render: function(st) {
+	render: function(data) {
+		var st = data[0];
 		var self = this;
 		this.lastState = st;
 		var m = st.modem || {};
@@ -521,6 +612,7 @@ return view.extend({
 			'style': hasIntSim ? '' : 'display:none !important;'
 		}, simContent || []);
 		body.appendChild(simSec);
+	body.appendChild(this.buildApnSection(data[1]));
 
 		// 1. Network RAT Mode Selection
 		var modeSec = E('div', { 'class': 'cbi-section u60-lk-sec' }, [
