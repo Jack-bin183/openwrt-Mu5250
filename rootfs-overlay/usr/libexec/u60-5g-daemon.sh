@@ -292,6 +292,24 @@ if [ -s "$APN_CFG" ]; then
 		export U60_CALL_AUTH="$cfg_auth" U60_CALL_USER="$cfg_user" U60_CALL_PASS="$cfg_pass"
 		APN_ARGS="--apn=$cfg_apn"
 		log "Applying custom APN configuration: apn=$cfg_apn pdp=$cfg_pdp auth=$cfg_auth sub=$SUB"
+	elif [ "$SUB" != "2" ]; then
+		auto_apn=""
+		srv_out="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"
+		mcc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MCC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
+		mnc_cur="$(printf '%s\n' "$srv_out" | sed -n "s/.*MNC: '\([0-9]*\)'.*/\1/p" | head -n 1)"
+		if [ "$mcc_cur" = "460" ]; then
+			case "$mnc_cur" in
+				0|00|2|02|4|04|7|07|8|08|13|20) auto_apn="cmnet" ;;
+				1|01|6|06|9|09|10)              auto_apn="3gnet" ;;
+				3|03|5|05|11|12)                auto_apn="ctnet" ;;
+				15)                             auto_apn="cbnet" ;;
+			esac
+		fi
+		if [ -n "$auto_apn" ]; then
+			PROFILE=0
+			export U60_CALL_AUTH=NONE
+			APN_ARGS="--apn=$auto_apn"
+		fi
 	fi
 fi
 
