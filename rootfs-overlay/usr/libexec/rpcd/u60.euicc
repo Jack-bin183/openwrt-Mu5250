@@ -74,13 +74,13 @@ function validTrust(profile) {
 }
 
 function downloadPrefix(profile) {
-	let routes = fs.popen('ip -4 route show default', 'r');
+	let routes = fs.popen('ip -4 route show default; ip -6 route show default', 'r');
 	let primary = routes?.read('line') || '';
 	routes?.close();
-	let interface = match(primary, /\bdev\s+(\S+)/);
-	let wisp = interface?.[1] == 'wlan0' ? 'export LPAC_HTTP_INTERFACE=if!wlan0; ' : '';
+	let device = match(primary, /\bdev\s+(rmnet_data0|wlan0)(\s|$)/)?.[1];
+	let egress = device ? 'export LPAC_HTTP_INTERFACE=if!' + device + '; ' : '';
 	return 'unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY LPAC_HTTP_INTERFACE; ' +
-		'export LPAC_CA_PROFILE=' + profile + '; ' + wisp;
+		'export LPAC_CA_PROFILE=' + profile + '; ' + egress;
 }
 
 function runLpa(command, limit, trust) {
