@@ -161,7 +161,7 @@ return view.extend({
 				E('div', { 'style': 'font-size:26px;font-weight:800;margin:4px 0;color:#10b981;' }, [
 					m.qci ? ('5QI / QCI ' + m.qci) : (st.ambr_syncing ? '同步中...' : '默认承载')
 				]),
-				E('div', { 'style': 'font-size:12px;opacity:0.85;' }, [ qciDesc(m.qci) + (m.dnn ? ' · APN/DNN: ' + m.dnn : '') ])
+				E('div', { 'style': 'font-size:12px;opacity:0.85;' }, [ qciDesc(m.qci) + (m.data_apn ? ' · APN/DNN: ' + m.data_apn : '') ])
 			]),
 			E('div', {
 				'style': 'padding:16px 18px;border-radius:12px;border:1px solid rgba(59,130,246,0.3);background:rgba(59,130,246,0.08);'
