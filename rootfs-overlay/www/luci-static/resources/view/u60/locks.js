@@ -52,6 +52,11 @@ function toastInfo(msg) {
 	}
 }
 
+function apnText(english, traditionalChinese) {
+	var locale = (L.env && L.env.lang) || document.documentElement.lang;
+	return /^zh(?:[_-]|$)/i.test(locale || '') ? traditionalChinese : english;
+}
+
 function parseBandNums(str, prefixRegex) {
 	var set = {};
 	if (!str) return set;
@@ -152,20 +157,22 @@ return view.extend({
 	buildApnSection: function(config) {
 		var section = E('div', { 'class': 'cbi-section u60-lk-sec' }, [
 			E('div', { 'class': 'u60-lk-sec-hdr' }, [
-				E('div', { 'class': 'u60-lk-sec-title' }, [ 'APN 接入点设置' ]),
-				E('span', { 'id': 'u60-apn-live' }, [ '当前 APN：' + ((config && config.live_apn) || '—') ])
+				E('div', { 'class': 'u60-lk-sec-title' }, [ apnText('APN settings', 'APN 設定') ]),
+				E('span', { 'id': 'u60-apn-live' }, [ apnText('Current APN: ', '目前 APN：') + ((config && config.live_apn) || '—') ])
 			])
 		]);
 		if (!config) {
-			section.appendChild(E('p', { 'class': 'u60-lk-sub' }, [ '无法读取 APN 设置，请刷新页面。' ]));
+			section.appendChild(E('p', { 'class': 'u60-lk-sub' }, [
+				apnText('Could not read APN settings. Reload the page.', '無法讀取 APN 設定，請重新整理。')
+			]));
 			return section;
 		}
 
 		var writable = L.hasViewPermission();
 		var status = E('p', { 'class': 'u60-lk-sub', 'aria-live': 'polite' });
 		var mode = E('select', { 'class': 'cbi-input-select', 'id': 'u60-apn-mode' }, [
-			E('option', { 'value': 'auto' }, [ '自动' ]),
-			E('option', { 'value': 'manual' }, [ '手动' ])
+			E('option', { 'value': 'auto' }, [ apnText('Automatic', '自動') ]),
+			E('option', { 'value': 'manual' }, [ apnText('Manual', '手動') ])
 		]);
 		var apn = E('input', {
 			'class': 'cbi-input-text', 'id': 'u60-apn-name', 'type': 'text',
@@ -182,7 +189,7 @@ return view.extend({
 
 		var save = E('button', {
 			'type': 'button', 'class': 'cbi-button cbi-button-apply', 'id': 'u60-apn-save'
-		}, [ '保存 APN' ]);
+		}, [ apnText('Save APN', '儲存 APN') ]);
 		function setDisabled(saving) {
 			mode.disabled = pdp.disabled = save.disabled = saving || !writable;
 			apn.disabled = saving || !writable || mode.value !== 'manual';
@@ -197,34 +204,37 @@ return view.extend({
 				pdp_type: pdp.value
 			};
 			if (request.mode === 'manual' && !/^[A-Za-z0-9._-]{1,62}$/.test(request.apn)) {
-				status.textContent = '请输入有效的手动 APN。';
+				status.textContent = apnText('Enter a valid APN.', '請輸入有效的 APN。');
 				apn.focus();
 				return;
 			}
 			setDisabled(true);
-			status.textContent = '正在保存…';
+			status.textContent = apnText('Saving…', '正在儲存…');
 			return fs.exec('/usr/bin/u60-ctl', [ 'apn-set', JSON.stringify(request) ]).then(function(res) {
 				var result = JSON.parse(res.stdout || '{}');
 				if (res.code !== 0 || !result.ok) {
-					status.textContent = result.saved ? 'APN 已保存，无法发起重新拨号。' :
-						result.error === 'config_locked' ? '另一项 APN 保存正在执行，请稍后重试。' : '无法保存 APN。';
+					status.textContent = result.saved ?
+						apnText('APN saved, but reconnect could not start.', 'APN 已儲存，無法啟動重新撥號。') :
+						result.error === 'config_locked' ?
+							apnText('Another APN save is in progress. Try again.', '正在儲存另一筆 APN 設定，請稍後再試。') :
+							apnText('Could not save APN.', '無法儲存 APN。');
 					return;
 				}
 				apn.value = result.apn || '';
 				status.textContent = {
-					pending: 'APN 已保存，正在重新拨号。',
-					deferred: 'APN 已保存，将在移动数据恢复后使用。',
-					unchanged: 'APN 设置没有变化。'
-				}[result.apply] || 'APN 已保存。';
+					pending: apnText('APN saved. Reconnecting.', 'APN 已儲存，正在重新撥號。'),
+					deferred: apnText('APN saved. It will apply when mobile data resumes.', 'APN 已儲存，將在行動數據恢復後套用。'),
+					unchanged: apnText('APN settings are unchanged.', 'APN 設定未變更。')
+				}[result.apply] || apnText('APN saved.', 'APN 已儲存。');
 			}).catch(function() {
-				status.textContent = '无法保存 APN。';
+				status.textContent = apnText('Could not save APN.', '無法儲存 APN。');
 			}).finally(function() { setDisabled(false); });
 		});
 		function field(label, control) {
 			return E('label', {}, [ E('span', {}, [ label ]), control ]);
 		}
 		section.appendChild(E('div', { 'class': 'u60-form-grid' }, [
-			field('选择方式', mode), field('APN', apn), field('PDP 类型', pdp)
+			field(apnText('Mode', '模式'), mode), field('APN', apn), field(apnText('PDP type', 'PDP 類型'), pdp)
 		]));
 		if (writable) section.appendChild(E('div', {}, [ save ]));
 		section.appendChild(status);
@@ -501,7 +511,7 @@ return view.extend({
 		var m = st.modem || {};
 		var hasIntSim = !!(m.has_internal_sim || st.has_internal_sim);
 		var liveApn = document.getElementById('u60-apn-live');
-		if (liveApn) liveApn.textContent = '当前 APN：' + (m.dnn || '—');
+		if (liveApn) liveApn.textContent = apnText('Current APN: ', '目前 APN：') + (m.dnn || '—');
 
 		var h2El = document.getElementById('u60-lk-h2');
 		if (h2El) {
