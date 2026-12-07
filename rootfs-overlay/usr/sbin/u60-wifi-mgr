@@ -629,15 +629,22 @@ function rs_rem(data, deg) {
 function generate_qr_matrix(text) {
 	let bytes = [];
 	for (let i = 0; i < length(text); i++) push(bytes, ord(text, i));
-	// Select smallest ECC-L version that fits byte mode (ver 3: 53B, ver 4: 78B, ver 5: 106B, ver 6: 134B)
+	// Select the smallest supported ECC-L version that fits the complete byte payload.
 	let ver = 3, data_cw = 55, ecc_cw = 15, blocks = 1, align = [6, 22];
 	if (length(bytes) > 53 && length(bytes) <= 78) {
 		ver = 4; data_cw = 80; ecc_cw = 20; blocks = 1; align = [6, 26];
 	} else if (length(bytes) > 78 && length(bytes) <= 106) {
 		ver = 5; data_cw = 108; ecc_cw = 26; blocks = 1; align = [6, 30];
-	} else if (length(bytes) > 106) {
+	} else if (length(bytes) > 106 && length(bytes) <= 134) {
 		ver = 6; data_cw = 136; ecc_cw = 18; blocks = 2; align = [6, 34];
-		if (length(bytes) > 134) bytes = slice(bytes, 0, 134);
+	} else if (length(bytes) > 134 && length(bytes) <= 154) {
+		ver = 7; data_cw = 156; ecc_cw = 20; blocks = 2; align = [6, 22, 38];
+	} else if (length(bytes) > 154 && length(bytes) <= 192) {
+		ver = 8; data_cw = 194; ecc_cw = 24; blocks = 2; align = [6, 24, 42];
+	} else if (length(bytes) > 192 && length(bytes) <= 230) {
+		ver = 9; data_cw = 232; ecc_cw = 30; blocks = 2; align = [6, 26, 46];
+	} else if (length(bytes) > 230) {
+		return [];
 	}
 	let sz = ver * 4 + 17;
 	let bits = [];
@@ -708,6 +715,17 @@ function generate_qr_matrix(text) {
 					set_fn(ax + dx, ay + dy, d != 1);
 				}
 		}
+	if (ver >= 7) {
+		let rem = ver;
+		for (let i = 0; i < 12; i++)
+			rem = (rem << 1) ^ ((rem >> 11) * 0x1f25);
+		let bits = (ver << 12) | rem;
+		for (let i = 0; i < 18; i++) {
+			let a = sz - 11 + (i % 3), b = int(i / 3);
+			set_fn(a, b, (bits >> i) & 1);
+			set_fn(b, a, (bits >> i) & 1);
+		}
+	}
 	// Reserve format bits
 	for (let i = 0; i <= 8; i++) {
 		if (i != 6) { set_fn(8, i, false); set_fn(i, 8, false); }
@@ -760,6 +778,10 @@ function write_wifi_qr(cfg) {
 		? `WIFI:T:nopass;S:${esc(r.ssid)};;`
 		: `WIFI:T:${auth};S:${esc(r.ssid)};P:${esc(r.key)};${r.hidden ? 'H:true;' : ''};`;
 	let mat = generate_qr_matrix(payload);
+	if (!length(mat)) {
+		fs.unlink(QR_TXT);
+		return { ok: false, error: 'Wi-Fi QR payload too long' };
+	}
 	let lines = [];
 	for (let row in mat)
 		push(lines, join('', map(row, v => v ? '1' : '0')));
@@ -1201,6 +1223,12 @@ function get_repeater_live(cfg, ui_active, force_sta, scache, mono_now) {
 		}
 	}
 
+	let ready = false;
+	if (connected && st_json.active && st_json.ip) {
+		ready = !!length(trim(sh('ip -4 route show default dev wlan0'))) ||
+			(!!length(trim(sh('ip -6 route show default dev wlan0'))) &&
+			 !!length(trim(sh('ip -6 -o addr show dev wlan0 scope global'))));
+	}
 	let rx_b = int(trim(fs.readfile('/sys/class/net/wlan0/statistics/rx_bytes') || '0'));
 	let tx_b = int(trim(fs.readfile('/sys/class/net/wlan0/statistics/tx_bytes') || '0'));
 	let band = (freq >= 5925) ? '6G' : ((freq >= 5000) ? '5G' : (freq > 0 ? '2.4G' : ''));
@@ -1217,7 +1245,8 @@ function get_repeater_live(cfg, ui_active, force_sta, scache, mono_now) {
 		custom_dns: rep.custom_dns,
 		wpa_state,
 		connected,
-		internet_ready: !!(connected && st_json.active && st_json.ip),
+		internet_ready: ready,
+		error: st_json.error || (st_json.active && !ready ? "no_default_route" : ""),
 		bssid,
 		freq_mhz: freq,
 		channel: freq > 0 ? freq_to_chan(freq) : 0,

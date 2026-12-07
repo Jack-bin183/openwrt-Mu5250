@@ -1,0 +1,9 @@
+#!/usr/bin/python3
+import ipaddress
+import sys
+
+try:
+    network = ipaddress.IPv6Network((sys.argv[1], 64), strict=False)
+except (ValueError, IndexError):
+    sys.exit(1)
+print(network, f"{network.network_address + 1}/64")

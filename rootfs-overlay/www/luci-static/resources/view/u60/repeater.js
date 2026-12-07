@@ -61,7 +61,10 @@ return view.extend({
 				badgeTxt = '网段冲突（上游网段同为 192.168.0.0/24，已回退至蜂窝网络）';
 			} else if (rep.internet_ready) {
 				badgeBg = '#10b981';
-				badgeTxt = '已连接 · 广域网流量优先经上游无线网络转发';
+				badgeTxt = '已連線 · 已取得中繼預設路由';
+			} else if (rep.connected && rep.error === 'no_default_route') {
+				badgeBg = '#d97706';
+				badgeTxt = '已連上基地台，但上游沒有可用的預設路由';
 			} else if (rep.connected) {
 				badgeBg = '#3b82f6';
 				badgeTxt = '已关联上游 AP · 正在获取 DHCP 地址...';
@@ -157,6 +160,7 @@ return view.extend({
 		return fs.exec('/usr/sbin/u60-wifi-mgr', [ 'repeater-toggle', enable ? '1' : '0', '--bg' ]).then(function(res) {
 			var d = {};
 			try { d = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+			if (!res || res.code || d.ok !== true) throw Error(d.error || '中繼設定未套用');
 			if (self.statusWrap) dom.content(self.statusWrap, self.renderStatusHero(d));
 			if (self.savedWrap && d.repeater) dom.content(self.savedWrap, self.renderSavedList(d.repeater.saved, d.repeater.ssid, d.repeater.enabled));
 			toastInfo(enable ? '已启用 Wi-Fi 无线中继！正在后台关联上级网络…' : '正在后台关闭 Wi-Fi 中继并恢复双频热点…');
@@ -275,6 +279,7 @@ return view.extend({
 		return fs.exec('/usr/sbin/u60-wifi-mgr', [ 'repeater-set', JSON.stringify(payload), '--bg' ]).then(function(res) {
 			var d = {};
 			try { d = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+			if (!res || res.code || d.ok !== true) throw Error(d.error || '中繼設定未套用');
 			if (self.statusWrap) dom.content(self.statusWrap, self.renderStatusHero(d));
 			if (self.savedWrap && d.repeater) dom.content(self.savedWrap, self.renderSavedList(d.repeater.saved, d.repeater.ssid, d.repeater.enabled));
 			toastInfo('已启动对「' + ssid + '」的无线中继！正在后台连接并获取 IP…');

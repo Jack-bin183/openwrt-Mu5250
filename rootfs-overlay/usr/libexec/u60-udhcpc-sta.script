@@ -31,6 +31,20 @@ ensure_repeater_nat66() {
 	fi
 }
 
+# Preserve an explicit administrator RA policy. Track only the override this
+# hook created, so renew, disconnect and reboot recovery are idempotent.
+repeater_ra_default() {
+    _ra="$(uci -q get dhcp.lan.ra_default 2>/dev/null || :)"
+    _owned="$(uci -q get dhcp.lan.u60_repeater_ra 2>/dev/null || :)"
+    if [ "$1" = on ]; then
+        [ -z "$_ra" ] || return 0
+        uci set dhcp.lan.ra_default=1 && uci set dhcp.lan.u60_repeater_ra=1 && uci commit dhcp
+    elif [ "$_owned" = 1 ]; then
+        [ "$_ra" != 1 ] || uci -q delete dhcp.lan.ra_default
+        uci -q delete dhcp.lan.u60_repeater_ra && uci commit dhcp
+    fi
+}
+
 suppress_cellular_ipv6_for_repeater() {
 	# 1. Remove 5G cellular IPv6 default route so neither router/OpenClash nor LAN clients leak IPv6 over rmnet_data0
 	ip -6 route del default dev rmnet_data0 2>/dev/null || :
@@ -62,16 +76,10 @@ suppress_cellular_ipv6_for_repeater() {
 	if [ -n "$_up_v6" ] && [ -n "$_up_v6_gw" ]; then
 		ip -6 route replace default via "$_up_v6_gw" dev "$IFACE" metric "${METRIC:-5}" 2>/dev/null || :
 		ensure_repeater_nat66
-		if [ "$(uci -q get dhcp.lan.ra_default 2>/dev/null || :)" != "1" ]; then
-			uci set dhcp.lan.ra_default='1' 2>/dev/null || :
-			uci commit dhcp 2>/dev/null || :
-		fi
+		repeater_ra_default on
 	else
 		remove_repeater_nat66
-		if [ -n "$(uci -q get dhcp.lan.ra_default 2>/dev/null || :)" ]; then
-			uci -q delete dhcp.lan.ra_default || :
-			uci commit dhcp 2>/dev/null || :
-		fi
+		repeater_ra_default off
 	fi
 	/etc/init.d/odhcpd reload >/dev/null 2>&1 || :
 }
@@ -80,16 +88,15 @@ restore_cellular_ipv6_after_repeater() {
 	remove_repeater_nat66
 	ip -6 route del default dev "$IFACE" 2>/dev/null || :
 	ip -6 addr flush dev "$IFACE" scope global 2>/dev/null || :
-	if [ -n "$(uci -q get dhcp.lan.ra_default 2>/dev/null || :)" ]; then
-		uci -q delete dhcp.lan.ra_default || :
-		uci commit dhcp 2>/dev/null || :
-	fi
+	repeater_ra_default off
 	if [ -f /tmp/run/u60-5g.env ] && grep -q '^READY=1$' /tmp/run/u60-5g.env 2>/dev/null; then
 		(
 			# shellcheck disable=SC1091
 			. /tmp/run/u60-5g.env
 			if [ -n "${IPV6_ADDR:-}" ] && [ -d /sys/class/net/rmnet_data0 ]; then
-				_pfx64="$(printf '%s\n' "$IPV6_ADDR" | awk -F: '{printf "%s:%s:%s:%s", $1, $2, $3, $4}')"
+				lan6=$(/usr/libexec/u60-ipv6-lan-prefix "$IPV6_ADDR") || lan6=""
+				_pfx64="${lan6% *}"
+				_lan_addr="${lan6#* }"
 				ip -6 addr replace "${IPV6_ADDR}/128" dev rmnet_data0 2>/dev/null || :
 				if [ -n "${IPV6_GW:-}" ]; then
 					ip -6 route replace "${IPV6_GW}/128" dev rmnet_data0 2>/dev/null || :
@@ -98,10 +105,10 @@ restore_cellular_ipv6_after_repeater() {
 					ip -6 route replace default dev rmnet_data0 metric 20 2>/dev/null || :
 				fi
 				if [ -n "$_pfx64" ] && [ -d /sys/class/net/br-lan ]; then
-					uci set network.lan.ip6prefix="${_pfx64}::/64" 2>/dev/null || :
+					uci set network.lan.ip6prefix="$_pfx64" 2>/dev/null || :
 					uci commit network 2>/dev/null || :
-					ip -6 addr replace "${_pfx64}::1/64" dev br-lan 2>/dev/null || :
-					ip -6 route replace "${_pfx64}::/64" dev br-lan metric 256 2>/dev/null || :
+					ip -6 addr replace "$_lan_addr" dev br-lan 2>/dev/null || :
+					ip -6 route replace "$_pfx64" dev br-lan metric 256 2>/dev/null || :
 				fi
 			fi
 		)
@@ -178,11 +185,27 @@ EOF
 
 		GW_FIRST=""
 		for gw in ${router:-}; do
-			GW_FIRST="$gw"
 			ip -4 route replace "${gw}/32" dev "$IFACE" 2>/dev/null || :
-			ip -4 route replace default via "$gw" dev "$IFACE" metric "${METRIC:-5}"
-			break
+			if ip -4 route replace default via "$gw" dev "$IFACE" metric "${METRIC:-5}"; then
+				GW_FIRST="$gw"
+				break
+			fi
 		done
+
+		if [ -z "$GW_FIRST" ]; then
+			ip -4 route del default dev "$IFACE" 2>/dev/null || :
+			if ! ip -6 route show default dev "$IFACE" | grep -q '^default' ||
+			   ! ip -6 -o addr show dev "$IFACE" scope global | grep -q ' inet6 '; then
+				if grep -q '"active":true' "$STATE_JSON" 2>/dev/null; then
+					restore_5g_dns
+					restore_cellular_ipv6_after_repeater
+				fi
+				printf '{"active":false,"iface":"%s","ip":"%s","gw":"","dns":"","subnet_conflict":false,"error":"no_default_route"}\n' "$IFACE" "$ip" > "${STATE_JSON}.tmp"
+				mv "${STATE_JSON}.tmp" "$STATE_JSON"
+				echo 1 > /tmp/.u60-force-slow
+				exit 0
+			fi
+		fi
 
 		# Demote rmnet_data0 metric=10 -> metric=20 if still at 10 so Wi-Fi WWAN takes priority cleanly
 		R5G_GW="$(ip -4 route show default dev rmnet_data0 2>/dev/null | awk '/via/{print $3; exit}')"

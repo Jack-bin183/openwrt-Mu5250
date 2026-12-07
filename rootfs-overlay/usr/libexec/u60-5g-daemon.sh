@@ -402,12 +402,14 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 	# while rmnet_data0 holds its /128 address + default route via carrier gateway.
 	# IMPORTANT: When Wi-Fi Repeater (wlan0 STA) is actively connected, keep IPV6_ADDR/128 on rmnet_data0
 	# for fast fallback, but DO NOT install cellular IPv6 default route or LAN SLAAC /64 prefix!
-	pfx64="$(printf '%s\n' "$IPV6_ADDR" | awk -F: '{printf "%s:%s:%s:%s", $1, $2, $3, $4}')"
+	lan6=$(/usr/libexec/u60-ipv6-lan-prefix "$IPV6_ADDR") || lan6=""
+	pfx64="${lan6% *}"
+	lan_addr="${lan6#* }"
 	rep_active=0
 	grep -q '"active":true' /tmp/run/u60-repeater.json 2>/dev/null && rep_active=1
 	ip -6 route flush dev rmnet_data0 scope global 2>/dev/null || :
 	ip -6 addr flush dev rmnet_data0 scope global 2>/dev/null || :
-	ip -6 route del "${pfx64}::/64" dev rmnet_data0 2>/dev/null || :
+	[ -n "$pfx64" ] && ip -6 route del "$pfx64" dev rmnet_data0 2>/dev/null || :
 	ip -6 addr replace "${IPV6_ADDR}/128" dev rmnet_data0
 	if [ -n "${IPV6_GW:-}" ]; then
 		ip -6 route replace "${IPV6_GW}/128" dev rmnet_data0
@@ -428,17 +430,18 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 	# (f_ncm NOTIFY_NETWORK_CONNECTION 0->1), which wedges macOS AppleUSBNCMData TX!
 	if [ -n "$pfx64" ] && [ "$rep_active" = "0" ]; then
 		old_pfx="$(uci -q get network.lan.ip6prefix 2>/dev/null || :)"
-		if [ "$old_pfx" != "${pfx64}::/64" ]; then
+		if [ "$old_pfx" != "$pfx64" ]; then
 			[ -n "$old_pfx" ] && ip -6 route del "$old_pfx" dev br-lan 2>/dev/null || :
 			[ -n "$old_pfx" ] && ip -6 route del unreachable "$old_pfx" dev lo 2>/dev/null || :
-			uci set network.lan.ip6prefix="${pfx64}::/64"
+			uci set network.lan.ip6prefix="$pfx64"
 			uci commit network
 		fi
 		# Purge any rotated global IPv6 address on br-lan (keep ULA fd*/fc* and current pfx64)
 		ip -6 -o addr show dev br-lan scope global 2>/dev/null | awk '{print $4}' | while read -r a6; do
 			case "$a6" in
-				fd*|fc*|"${pfx64}:"*) ;;
-				*) ip -6 addr del "$a6" dev br-lan 2>/dev/null || : ;;
+				fd*|fc*|"$lan_addr") ;;
+				*) existing=$(/usr/libexec/u60-ipv6-lan-prefix "${a6%/*}") || continue
+				   [ "${existing% *}" = "$pfx64" ] || ip -6 addr del "$a6" dev br-lan 2>/dev/null || : ;;
 			esac
 		done
 		for _bp in usb0 usb1 usb2 usb3 ecm0 rndis0 ncm0 wlan2; do
@@ -456,10 +459,10 @@ if [ -n "${IPV6_ADDR:-}" ]; then
 			ip link set dev "$_bp" up 2>/dev/null || :
 		done
 		[ "$(uci -q get u60_wifi.repeater.enabled 2>/dev/null)" != "1" ] && [ -d /sys/class/net/wlan0 ] && ip link set dev wlan0 master br-lan 2>/dev/null || :
-		ip -6 addr replace "${pfx64}::1/64" dev br-lan 2>/dev/null || :
-		ip -6 route replace "${pfx64}::/64" dev br-lan metric 256 2>/dev/null || :
+		ip -6 addr replace "$lan_addr" dev br-lan 2>/dev/null || :
+		ip -6 route replace "$pfx64" dev br-lan metric 256 2>/dev/null || :
 		/etc/init.d/odhcpd reload >/dev/null 2>&1 || :
-		log "IPv6 configured: WAN ${IPV6_ADDR}/128 gw ${IPV6_GW:-none}, LAN SLAAC ${pfx64}::/64"
+		log "IPv6 configured: WAN ${IPV6_ADDR}/128 gw ${IPV6_GW:-none}, LAN SLAAC $pfx64"
 	fi
 else
 	# Carrier PDU is IPv4-only (e.g. CMHK roaming): purge any stale global IPv6 routes/prefixes
