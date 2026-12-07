@@ -1105,49 +1105,6 @@ function poll_modem_medium() {
 let prev_sms_sig = null;
 let prev_sms_cnt = 0;
 let prev_sms_time = '';
-let g_last_diag_check_s = 0;
-let g_missing_diag_strikes = 0;
-
-function ensure_agm_diag_healthy(now_s) {
-	if (now_s - g_last_diag_check_s < 6) return;
-	g_last_diag_check_s = now_s;
-	if (!fs.access('/proc/1/root/usr/bin/diag-router')) return;
-	let has_agm = fs.access('/tmp/mbb_agm_server_ready');
-	let has_diag = false;
-	for (let d in (fs.lsdir('/proc') || [])) {
-		if (!match(d, /^\d+$/)) continue;
-		let st = fs.readfile(`/proc/${d}/stat`);
-		if (st) {
-			let rp = rindex(st, ')');
-			if (rp >= 0 && substr(st, rp + 2, 1) == 'Z') continue;
-		}
-		let cmd = fs.readfile(`/proc/${d}/cmdline`);
-		if (!cmd || length(cmd) == 0) continue;
-		if (index(cmd, '/diag-router') >= 0) {
-			has_diag = true;
-			break;
-		}
-		if (!has_agm && index(cmd, '/agm_server') >= 0) {
-			has_agm = true;
-		}
-	}
-	if (has_agm && !has_diag) {
-		g_missing_diag_strikes++;
-		// Wait 2 consecutive checks (~6-12s) so procd's respawn handles normal restarts without racing
-		if (g_missing_diag_strikes >= 2) {
-			g_missing_diag_strikes = 0;
-			system('logger -t u60-modemd "agm_server active without diag-router; respawning jailed diag-router" >/dev/null 2>&1');
-			if (fs.access('/proc/1/root/sbin/ujail') && fs.access('/proc/1/root/etc/capabilities/diag-router.json')) {
-				system('(/usr/sbin/chroot /proc/1/root /sbin/ujail -n diag-router -U system -G system -C /etc/capabilities/diag-router.json -- /usr/bin/diag-router </dev/null >/dev/null 2>&1 &) >/dev/null 2>&1');
-			} else {
-				system('(/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/bin/diag-router </dev/null >/dev/null 2>&1 &) >/dev/null 2>&1');
-			}
-		}
-	} else {
-		g_missing_diag_strikes = 0;
-	}
-}
-
 function push_cfg_channels(c) {
 	let chs = [];
 	let bark_en = (c.bark_enabled != null) ? !!c.bark_enabled : (length(trim('' + (c.device_key || ''))) > 0 || (!c.wecom_enabled && !c.tg_enabled && !c.webhook_enabled));
@@ -3201,7 +3158,6 @@ while (true) {
 	manage_usb_typec_and_lan();
 	let now_s = time();
 	if (g_autosleep_mode != 's2idle') {
-		ensure_agm_diag_healthy(now_s);
 	}
 	let scr_awake = fs.access('/tmp/u60-screen.awake');
 	now_s = time();

@@ -151,31 +151,11 @@ start_hal() {
 		ln -sf /proc/1/root/usr/lib/audio.primary.default.so /usr/lib/hw/audio.primary.default.so
 	fi
 
-	# 4. Ensure single stock-jailed diag-router (keeps agm_server libdiag socket connected
-	#    at 0% CPU and avoids root MHI USB handle thread storm), servicemanager, agm_server, and csd_server
-	if ubus call service list '{"name":"u60-voice"}' 2>/dev/null | grep -q '"diag_router"'; then
-		for _dw in 1 2 3 4; do
-			[ "$(count_proc_arg '/usr/bin/diag-router')" -ge 1 ] && break
-			sleep 1
-		done
-	fi
-	dr_cnt="$(count_proc_arg '/usr/bin/diag-router')"
-	if [ "$dr_cnt" -gt 1 ]; then
-		cleanup_stray_diag
+	# procd owns the diagnostic supervisor. Give its socket time to come up.
+	for _dw in 1 2 3 4; do
+		diag_router_pid >/dev/null && break
 		sleep 1
-		dr_cnt="$(count_proc_arg '/usr/bin/diag-router')"
-	fi
-	if [ "$dr_cnt" -eq 0 ]; then
-		if [ -x /proc/1/root/sbin/ujail ] && [ -e /proc/1/root/etc/capabilities/diag-router.json ]; then
-			(
-				exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&- 2>/dev/null || :
-				exec /usr/sbin/chroot /proc/1/root /sbin/ujail -n diag-router -U system -G system -C /etc/capabilities/diag-router.json -- /usr/bin/diag-router </dev/null >/dev/null 2>&1
-			) &
-		else
-			spawn_clean_daemon /proc/1/root/usr/bin/diag-router
-		fi
-		sleep 1
-	fi
+	done
 
 	sm_cnt="$(count_proc_arg '/usr/bin/servicemanager')"
 	if [ "$sm_cnt" -gt 1 ]; then
@@ -255,52 +235,49 @@ stop_hal() {
 	return 0
 }
 
-cleanup_stray_diag() {
-	# Kill only unmanaged diag-router instances (whose PID and PPid do NOT match procd's
-	# u60-voice.diag_router ujail supervisor) before/after procd registers diag_router.
-	managed_pid="$(ubus call service list '{"name":"u60-voice"}' 2>/dev/null | \
-		jsonfilter -e '@["u60-voice"].instances.diag_router.pid' 2>/dev/null || :)"
-	killed_any=0
-	for cmdf in /proc/[0-9]*/cmdline; do
-		[ -r "$cmdf" ] || continue
-		pid="${cmdf#/proc/}"
-		pid="${pid%/cmdline}"
-		[ "$pid" = "$$" ] && continue
-		[ -n "$managed_pid" ] && [ "$pid" = "$managed_pid" ] && continue
-		ppid="$(awk '/^PPid:/{print $2}' "/proc/$pid/status" 2>/dev/null || :)"
-		[ -n "$managed_pid" ] && [ "$ppid" = "$managed_pid" ] && continue
-		line="$(tr '\0' ' ' < "$cmdf" 2>/dev/null || :)"
-		if is_hal_cmdline "$line" '/usr/bin/diag-router'; then
-			kill -TERM "$pid" 2>/dev/null || :
-			killed_any=1
+is_diag_router() {
+	local proc="$1" exe
+	exe="$(readlink "$proc/exe" 2>/dev/null)" || return 1
+	case "$exe" in
+		*/diag-router) return 0 ;;
+		*/libc.so|*/ld-musl-*.so.1)
+			# Some stock binaries are run directly through the musl loader.
+			tr '\0' '\n' < "$proc/cmdline" 2>/dev/null |
+				grep -qx -e '/usr/bin/diag-router' -e '/proc/1/root/usr/bin/diag-router'
+			;;
+		*) return 1 ;;
+	esac
+}
+
+diag_router_pid() {
+	local proc
+	for proc in /proc/[0-9]*; do
+		if is_diag_router "$proc"; then
+			printf '%s\n' "${proc##*/}"
+			return 0
 		fi
 	done
-	if [ "$killed_any" = "1" ]; then
-		usleep 150000 2>/dev/null || sleep 1
-		for cmdf in /proc/[0-9]*/cmdline; do
-			[ -r "$cmdf" ] || continue
-			pid="${cmdf#/proc/}"
-			pid="${pid%/cmdline}"
-			[ "$pid" = "$$" ] && continue
-			[ -n "$managed_pid" ] && [ "$pid" = "$managed_pid" ] && continue
-			ppid="$(awk '/^PPid:/{print $2}' "/proc/$pid/status" 2>/dev/null || :)"
-			[ -n "$managed_pid" ] && [ "$ppid" = "$managed_pid" ] && continue
-			line="$(tr '\0' ' ' < "$cmdf" 2>/dev/null || :)"
-			if is_hal_cmdline "$line" '/usr/bin/diag-router'; then
-				kill -KILL "$pid" 2>/dev/null || :
-			fi
-		done
-	fi
-	return 0
+	return 1
+}
+
+supervise_diag_router() {
+	local pid
+	# Reuse a working stock instance. Starting a second copy competes for USB
+	# diagnostic endpoints and can turn a startup error into a respawn loop.
+	while pid="$(diag_router_pid)"; do
+		while is_diag_router "/proc/$pid"; do sleep 8; done
+	done
+	exec /usr/sbin/chroot /proc/1/root /sbin/ujail -n diag-router -U system -G system \
+		-C /etc/capabilities/diag-router.json -- /usr/bin/diag-router
 }
 
 case "${1:-}" in
 	ensure-cert)        ensure_cert ;;
-	cleanup-stray-diag) cleanup_stray_diag ;;
+	supervise-diag)     supervise_diag_router ;;
 	start-hal)          ensure_cert; start_hal ;;
 	stop-hal)           stop_hal "${2:-}" ;;
 	*)
-		echo "Usage: $0 {ensure-cert|cleanup-stray-diag|start-hal|stop-hal [--no-nv]}" >&2
+		echo "Usage: $0 {ensure-cert|supervise-diag|start-hal|stop-hal [--no-nv]}" >&2
 		exit 1
 		;;
 esac
