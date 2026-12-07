@@ -1440,7 +1440,7 @@
             </div>
             <span class="sig-mono muted">${esc(fmtSigTime(r.ts_ms))}</span>
           </div>
-          <div class="sig-msg-name">${esc(r.name || r.channel || '--')}</div>
+          <div class="sig-msg-name">${esc(r.name || r.channel || '--')}${r.cause_code != null ? ` · #${esc(String(r.cause_code))} ${esc(r.cause_text || '未知原因')}` : ''}</div>
           <div class="row-between muted sig-mono">
             <span>#${r.seq} · ${esc(radioMeta)}</span>
             <span>${Number(r.length || 0)} B ›</span>
@@ -1522,6 +1522,10 @@
           </div>
         </div>
         <div class="sig-meta-grid">
+          ${det.psi != null ? `<div class="sig-meta-cell"><small>PDU 会话 ID</small><span>${esc(String(det.psi))}</span></div>` : ''}
+          ${det.pti != null ? `<div class="sig-meta-cell"><small>PTI</small><span>${esc(String(det.pti))}</span></div>` : ''}
+          ${det.cause_code != null ? `<div class="sig-meta-cell"><small>5GSM cause</small><span>#${esc(String(det.cause_code))} ${esc(det.cause_text || '未知原因')}</span></div>` : ''}
+          ${rec.recv_mono_ms != null ? `<div class="sig-meta-cell"><small>主机接收时间（单调毫秒）</small><span>${esc(String(rec.recv_mono_ms))}</span></div>` : ''}
           <div class="sig-meta-cell"><small>制式 / 方向</small><span class="sig-mono">${esc(rec.rat || '--')} · ${rec.direction === 'downlink' ? '下行' : (rec.direction === 'uplink' ? '上行' : esc(rec.direction || '--'))}</span></div>
           <div class="sig-meta-cell"><small>协议层 / 信道</small><span class="sig-mono">${esc((rec.layer || '--') + ' / ' + (rec.channel || '--'))}</span></div>
           <div class="sig-meta-cell"><small>PCI / ARFCN</small><span class="sig-mono">${(rec.pci || rec.arfcn) ? esc((rec.pci ?? '--') + ' / ' + (rec.arfcn ?? '--')) : '--'}</span></div>
@@ -1579,7 +1583,7 @@
     const titleEl = document.getElementById('sig-live-title');
     if (titleEl) {
       titleEl.textContent = running
-        ? ('信令抓取运行中' + (Number(st.duration_sec || 0) > 0 ? ` · 剩余 ${Number(st.remaining_sec || 0)}s` : ' · 持续监听'))
+        ? ((st.capture_ready === false ? '正在初始化采集器' : '信令抓取运行中') + (Number(st.duration_sec || 0) > 0 ? ` · 剩余 ${Number(st.remaining_sec || 0)}s` : ' · 持续监听'))
         : sigReasonLabel(st.reason);
     }
     const statEl = document.getElementById('sig-live-stats');
@@ -1591,6 +1595,9 @@
       if (st.decoder_available === false) {
         decEl.className = 'sig-dec-pill warn';
         decEl.textContent = '仅原始字节 / HEX';
+      } else if (st.decoder_last_error) {
+        decEl.className = 'sig-dec-pill warn';
+        decEl.textContent = '协议模块加载失败：' + st.decoder_last_error;
       } else if (st.decoder_warm) {
         decEl.className = 'sig-dec-pill ready';
         decEl.textContent = `pycrate 就绪 · 缓存 ${Number(st.decoder_cache_entries || 0)}`;

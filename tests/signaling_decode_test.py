@@ -1,5 +1,10 @@
 """Regression tests for NAS & RRC labels and security-header decoding."""
+import io
+import json
+import os
 import runpy
+import socket
+from unittest.mock import patch
 import sys
 import tempfile
 import unittest
@@ -22,6 +27,28 @@ class SignalingDecodeTest(unittest.TestCase):
                 self.assertTrue(detail["decoded"])
                 self.assertEqual(detail["inner_name"].lower(), "pdu session establishment " + inner)
                 self.assertIn("nas transport", detail["outer_name"].lower())
+
+    def test_bundled_5gsm_session_fields(self):
+        for pdu, code, label in [('2e0307c31b', 27, 'Missing or unknown DNN'),
+                                 ('2e0307d324', 36, 'Regular deactivation'),
+                                 ('2e0307d15927', 39, 'Reactivation requested'),
+                                 ('2e0307c3ff', 255, None)]:
+            for payload in [pdu, '7e006801%04x' % (len(pdu) // 2) + pdu]:
+                with self.subTest(payload=payload):
+                    result = DECODER['decode_nas'](dict(rat='NR', payload_hex=payload))
+                    self.assertTrue(result['decoded'])
+                    self.assertEqual((result['psi'], result['pti'], result['cause_code']), (3, 7, code))
+                    self.assertEqual(result.get('cause_text'), label)
+        optional = DECODER['decode_nas'](dict(rat='NR', payload_hex='2e0307d1'))
+        self.assertEqual(optional['psi'], 3)
+        self.assertNotIn('cause_code', optional)
+
+    def test_opaque_containers_do_not_supply_session_fields(self):
+        for payload in ['7e00680200052e0307c31b', '7e02aabbccdd052e0307c31b',
+                        '7e00680100022e03', '2e0307c3']:
+            with self.subTest(payload=payload):
+                result = DECODER['decode_nas'](dict(rat='NR', payload_hex=payload))
+                self.assertFalse({'psi', 'pti', 'cause_code', 'cause_text'}.intersection(result))
 
     def test_inference_requires_valid_5gsm_epd(self):
         record = dict(rat="NR", channel="5GSM", direction="unknown", payload_hex="2e0101c1")
@@ -109,13 +136,67 @@ class SignalingDecodeTest(unittest.TestCase):
     def test_load_record_ignores_partial_trailing_line_and_missing_file(self):
         load_record = DECODER["load_record"]
         self.assertIsNone(load_record("/tmp/u60-nonexistent-test-file-99999.jsonl", 1))
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".jsonl") as tmp:
-            tmp.write('{"seq": 1, "rat": "NR"}\n')
-            tmp.write("{corrupt json line\n")
-            tmp.write('{"seq": 2, "rat": "LTE"}')  # incomplete trailing line without \n
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'capture.jsonl'
+            path.write_bytes(b'{"seq":1,"rat":"NR"}\n{corrupt json line\n{"seq":2,"rat":"LTE"}')
+            self.assertEqual(load_record(path, 1), {'seq': 1, 'rat': 'NR'})
+            self.assertIsNone(load_record(path, 2))
+            with path.open('ab') as out:
+                out.write(b'\n')
+            self.assertEqual(load_record(path, 2)['rat'], 'LTE')
+            replacement = path.with_suffix('.new')
+            replacement.write_bytes(b'{"seq":1,"rat":"LTE"}\n')
+            replacement.replace(path)
+            self.assertIsNone(load_record(path, 2))
+            self.assertEqual(load_record(path, 1)['rat'], 'LTE')
+
+    def test_index_skips_oversized_records_and_does_not_rescan(self):
+        index = DECODER['CaptureIndex']()
+        with tempfile.TemporaryFile() as tmp:
+            tmp.write(b'x' * (DECODER['MAX_RECORD'] + 100) + b'\n{"seq":3}\n')
             tmp.flush()
-            self.assertEqual(load_record(tmp.name, 1), {"seq": 1, "rat": "NR"})
-            self.assertIsNone(load_record(tmp.name, 2))
+            index.refresh(tmp)
+            self.assertEqual(index.read(tmp, 3), {'seq': 3})
+            with patch.dict(index.refresh.__globals__, detail_cache_key=lambda _: self.fail('rescan')):
+                index.refresh(tmp)
+
+    def test_names_returns_bundled_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'capture.jsonl'
+            path.write_text(json.dumps(dict(seq=7, rat='NR', layer='NAS', payload_hex='2e0307d324')) + '\n')
+            result = DECODER['decode_names'](path, 4)
+            self.assertEqual(result['metadata']['7'], dict(psi=3, pti=7, cause_code=36,
+                                                            cause_text='Regular deactivation'))
+
+    def test_command_framing(self):
+        parse = DECODER['parse_command']
+        for frame in [b'PING\n', b'1\n', b'NAMES 2000\n', b'NAMES\n']:
+            self.assertEqual(parse(frame), frame[:-1].decode('ascii'))
+        for frame in [b'PING', b'PING\r\n', b'1\n2\n', b'NAMES 0\n', b'NAMES 2001\n',
+                      b'NAMESx\n', b'1' * 33 + b'\n', b'+1\n', b'\xff\n']:
+            with self.subTest(frame=frame), self.assertRaises(ValueError):
+                parse(frame)
+        for frame, valid in [(b'PING\n', True), (b'PING', False), (b'A' * 33, False),
+                             (b'PING\n1\n', False)]:
+            with socket.socketpair() [0] if False else self.subTest(frame=frame):
+                sender, receiver = socket.socketpair()
+                with sender, receiver:
+                    sender.sendall(frame)
+                    sender.shutdown(socket.SHUT_WR)
+                    if valid:
+                        self.assertEqual(DECODER['receive_frame'](receiver, 32, 1), frame)
+                    else:
+                        with self.assertRaises(ValueError):
+                            DECODER['receive_frame'](receiver, 32, 1)
+
+    def test_import_error_status(self):
+        state = {'pid': 12, 'loaded': []}
+        func = DECODER['decoder_module']
+        with patch.dict(func.__globals__, WORKER_STATE=state, update_worker_state=state.update):
+            with self.assertRaises(ModuleNotFoundError):
+                func('test', 'missing_signaling_test_module')
+        self.assertEqual(state['state'], 'error')
+        self.assertIn('ModuleNotFoundError', state['import_errors']['test'])
 
 
 if __name__ == "__main__":

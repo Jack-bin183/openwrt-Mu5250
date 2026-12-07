@@ -26,7 +26,6 @@ const SIG_RUNTIME       = '/usr/lib/u60-signaling/pycrate.zip';
 const SIG_PYTHON        = '/usr/bin/python3';
 const SIG_WORKER_STATUS = '/tmp/u60-signaling-decoder-status.json';
 const SIG_WORKER_LOG    = '/tmp/u60-signaling-decoder.log';
-const SIG_WORKER_PORT   = 59525;
 
 function sh(cmd) {
 	let p = fs.popen(cmd + ' 2>/dev/null', 'r');
@@ -804,7 +803,7 @@ function sig_worker_start() {
 }
 
 function sig_worker_call(command) {
-	return safe_json_obj(sh(`printf '%s\n' ${sq(command)} | timeout 45 nc 127.0.0.1 ${SIG_WORKER_PORT}`));
+	return safe_json_obj(sh(`printf '%s\n' ${sq(command)} | timeout 45 ${sq(SIG_PYTHON)} -B ${sq(SIG_DECODER)} --client`));
 }
 
 function sig_write_state(st) {
@@ -836,10 +835,13 @@ function sig_state() {
 	let worker = sig_worker_state();
 	st.decoder_state = worker.state || 'stopped';
 	st.decoder_warm = worker.state == 'ready';
+	st.decoder_last_error = worker.last_error || '';
+	st.capture_ready = st.running && (st.capture_ready ?? (st.reason == 'running'));
 	st.decoder_cache_hits = int(worker.cache_hits || 0, 10);
 	st.decoder_cache_entries = int(worker.cache_entries || 0, 10);
 	if (st.running && !sig_process_running(st.pid)) {
 		st.running = false;
+		st.capture_ready = false;
 		if (!st.reason || st.reason == 'running') st.reason = 'process_exit';
 		st.remaining_sec = 0;
 		st.updated_ts = time();
@@ -975,10 +977,10 @@ if (cmd == 'signaling') {
 		sig_worker_start();
 		spawn_detached(`${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
 		let started = false;
-		for (let i = 0; i < 14; i++) {
+		for (let i = 0; i < 80; i++) {
 			sleep(100);
 			let cur = sig_state();
-			if (cur.running && sig_process_running(cur.pid)) {
+			if (cur.capture_ready && sig_process_running(cur.pid)) {
 				st = cur;
 				started = true;
 				break;
@@ -986,7 +988,7 @@ if (cmd == 'signaling') {
 		}
 		st = sig_state();
 		st.ok = started;
-		if (!started) st.error = 'capture_start_failed';
+		if (!started) st.error = st.running ? 'capture_still_initializing' : 'capture_start_failed';
 		print(sprintf('%J\n', st));
 		if (!started) exit(1);
 	} else if (action == 'stop') {
@@ -1020,6 +1022,7 @@ if (cmd == 'signaling') {
 				if (type(r) != 'object' || int(r.seq || 0, 10) <= 0) continue;
 				push(items, {
 					seq: int(r.seq, 10), ts_ms: r.ts_ms, qxdm_ts: r.qxdm_ts,
+					capture_id: r.capture_id, recv_mono_ms: r.recv_mono_ms,
 					log_id: r.log_id, rat: r.rat, layer: r.layer,
 					direction: r.direction, channel: r.channel, name: r.name,
 					pci: r.pci, arfcn: r.arfcn, pdu_id: r.pdu_id,
@@ -1034,6 +1037,13 @@ if (cmd == 'signaling') {
 				for (let r in items) {
 					let decoded_name = named.names['' + r.seq];
 					if (decoded_name) r.name = decoded_name;
+				}
+			}
+			if (named.ok && type(named.metadata) == 'object') {
+				for (let r in items) {
+					let meta = named.metadata['' + r.seq];
+					if (meta) for (let field in ['psi', 'pti', 'cause_code', 'cause_text'])
+						if (meta[field] != null) r[field] = meta[field];
 				}
 			}
 			if (named.ok && type(named.directions) == 'object') {
@@ -1054,12 +1064,12 @@ if (cmd == 'signaling') {
 			exit(1);
 		}
 		let sequence = int(seq_raw, 10);
-		let rec = sig_read_record(sequence);
-		if (!rec) {
-			print(sprintf('%J\n', { ok: false, error: 'record_not_found', seq: sequence }));
-			exit(1);
-		}
 		if (!sig_decoder_ready()) {
+			let rec = sig_read_record(sequence);
+			if (!rec) {
+				print(sprintf('%J\n', { ok: false, error: 'record_not_found', seq: sequence }));
+				exit(1);
+			}
 			print(sprintf('%J\n', {
 				ok: true, record: rec,
 				detail: {
@@ -1082,6 +1092,8 @@ if (cmd == 'signaling') {
 		if (decoded.ok && type(decoded.record) == 'object' && type(decoded.detail) == 'object') {
 			print(sprintf('%J\n', decoded));
 		} else {
+			let rec = sig_read_record(sequence);
+			if (!rec) { print('{"ok":false,"error":"record_not_found"}\n'); exit(1); }
 			print(sprintf('%J\n', {
 				ok: true, record: rec,
 				detail: {
@@ -1096,7 +1108,7 @@ if (cmd == 'signaling') {
 			print('{"ok":false,"error":"capture_running","message":"请先停止抓取再清空记录"}\n');
 			exit(1);
 		}
-		fs.writefile(SIG_JSONL, '');
+		fs.unlink(SIG_JSONL);
 		let cleared = {
 			ok: true, running: false, pid: 0, started_ts: 0, updated_ts: time(),
 			duration_sec: int(st.duration_sec || 0, 10), remaining_sec: 0,

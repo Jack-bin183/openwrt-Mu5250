@@ -431,7 +431,7 @@ return view.extend({
 		var btnExp = document.getElementById('u60-sig-export');
 
 		if (dot) dot.className = 'u60-ns-dot' + (running ? ' live' : '');
-		if (title) title.textContent = running ? '实时空口信令抓取运行中' : reasonText(st.reason);
+		if (title) title.textContent = running ? (st.capture_ready === false ? '正在初始化采集器…' : '实时空口信令抓取运行中') : reasonText(st.reason);
 		if (stats) {
 			stats.textContent = '已捕获 ' + Number(st.count || 0) + ' 条信令  ·  原始载荷 ' + fmtBytes(st.raw_bytes) +
 				'  ·  错误 ' + Number(st.errors || 0) +
@@ -461,6 +461,8 @@ return view.extend({
 			if (st.decoder_available === false) {
 				dc += ' warn';
 				dt = '未检测到 Python/pycrate · 仍支持查看原始信令与 HEX';
+			} else if (st.decoder_last_error) {
+				dc += ' warn'; dt = '协议模块加载失败：' + st.decoder_last_error;
 			} else if (st.decoder_warm) {
 				dc += ' ready';
 				dt = 'pycrate 常驻解码就绪 · 缓存 ' + Number(st.decoder_cache_entries || 0) + ' 条 · 命中 ' + Number(st.decoder_cache_hits || 0) + ' 次';
@@ -482,7 +484,7 @@ return view.extend({
 			shownEl.textContent = '显示 ' + items.length + ' / 最近 ' + (this.sigItems || []).length + ' 条（总计 ' + Number(st.count || 0) + ' 条）';
 		}
 		var sig = items.map(function(r) {
-			return [ r.seq, r.name, r.direction, r.channel, r.length, r.pci, r.arfcn ].join(':');
+			return [ r.capture_id, r.seq, r.name, r.cause_code, r.direction, r.channel, r.length, r.pci, r.arfcn ].join(':');
 		}).join('|');
 		if (!forceRows && sig === this.lastSigTableSig) return;
 		this.lastSigTableSig = sig;
@@ -532,6 +534,7 @@ return view.extend({
 				E('td', { 'class': 'td u60-ns-mono' }, [ present(r.layer) + ' / ' + present(r.channel) ]),
 				E('td', { 'class': 'td', 'style': 'font-weight:700;' }, [
 					present(r.name),
+					r.cause_code != null ? E('small', {}, [ ' · #' + r.cause_code + ' ' + (r.cause_text || '未知原因') ]) : '',
 					isEnc ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;' }, [ '加密安全头' ]) : ''
 				]),
 				E('td', { 'class': 'td u60-ns-mono' }, [
@@ -684,6 +687,10 @@ return view.extend({
 			E('div', { 'class': 'u60-ns-detail-meta' }, [
 				metaBox('捕获时间', fmtTime(rec.ts_ms)),
 				metaBox('QXDM 时间戳', rec.qxdm_ts),
+				...(rec.recv_mono_ms != null ? [metaBox('主机接收时间（单调毫秒）', rec.recv_mono_ms)] : []),
+				...(detail.psi != null ? [metaBox('PDU 会话 ID', detail.psi)] : []),
+				...(detail.pti != null ? [metaBox('PTI', detail.pti)] : []),
+				...(detail.cause_code != null ? [metaBox('5GSM cause', '#' + detail.cause_code + ' ' + (detail.cause_text || '未知原因'))] : []),
 				metaBox('制式 / 方向', present(rec.rat) + ' · ' + (rec.direction === 'downlink' ? '下行' : (rec.direction === 'uplink' ? '上行' : present(rec.direction)))),
 				metaBox('协议层 / 信道', present(rec.layer) + ' / ' + present(rec.channel)),
 				metaBox('日志码 / PDU ID', (rec.log_id ? '0x' + rec.log_id : '--') + ' / ' + present(rec.pdu_id)),

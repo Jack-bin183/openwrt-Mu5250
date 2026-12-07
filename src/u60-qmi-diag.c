@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
+#include <limits.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -112,60 +113,71 @@ static void put_le32(uint8_t *buf, int *off, uint32_t v) {
 }
 
 /* -------------------- QMI Client Helper -------------------- */
+typedef struct {
+    void *cci, *svc;
+    qmi_cci_os_signal_type os_notif, os_cli;
+    qmi_client_type notifier, client;
+    qmi_client_send_msg_sync_fn send;
+    qmi_client_release_fn release;
+} QmiContext;
+
+static void close_qmi_service(QmiContext *ctx) {
+    if (ctx->client) ctx->release(ctx->client);
+    if (ctx->notifier) ctx->release(ctx->notifier);
+    if (ctx->svc) dlclose(ctx->svc);
+    if (ctx->cci) dlclose(ctx->cci);
+    memset(ctx, 0, sizeof(*ctx));
+}
+
 static int open_qmi_service(const char *svc_lib, const char *svc_sym,
                             int32_t maj, int32_t min, int32_t tool,
-                            void **out_cci_dl, void **out_svc_dl,
-                            qmi_client_type *out_Notifier, qmi_client_type *out_Client,
-                            qmi_client_send_msg_sync_fn *out_send,
-                            qmi_client_release_fn *out_rel,
+                            QmiContext *ctx,
                             char *err, size_t err_sz)
 {
-    void *cci = dlopen("libqmi_cci.so.1", RTLD_NOW | RTLD_GLOBAL);
-    if (!cci) cci = dlopen("/proc/1/root/usr/lib/libqmi_cci.so.1", RTLD_NOW | RTLD_GLOBAL);
-    if (!cci) {
+    ctx->cci = dlopen("libqmi_cci.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (!ctx->cci) ctx->cci = dlopen("/proc/1/root/usr/lib/libqmi_cci.so.1", RTLD_NOW | RTLD_GLOBAL);
+    if (!ctx->cci) {
         snprintf(err, err_sz, "dlopen libqmi_cci: %s", dlerror());
-        return -1;
+        goto fail;
     }
-    void *svc = dlopen(svc_lib, RTLD_NOW | RTLD_GLOBAL);
-    if (!svc) {
+    ctx->svc = dlopen(svc_lib, RTLD_NOW | RTLD_GLOBAL);
+    if (!ctx->svc) {
         char alt[256];
         snprintf(alt, sizeof(alt), "/proc/1/root/usr/lib/%s", svc_lib);
-        svc = dlopen(alt, RTLD_NOW | RTLD_GLOBAL);
+        ctx->svc = dlopen(alt, RTLD_NOW | RTLD_GLOBAL);
     }
-    if (!svc) {
+    if (!ctx->svc) {
         snprintf(err, err_sz, "dlopen %s: %s", svc_lib, dlerror());
-        dlclose(cci);
-        return -1;
+        goto fail;
     }
 
-    get_svc_obj_fn get_obj = (get_svc_obj_fn)dlsym(svc, svc_sym);
-    qmi_client_notifier_init_fn fn_notif = (qmi_client_notifier_init_fn)dlsym(cci, "qmi_client_notifier_init");
-    qmi_client_get_service_list_fn fn_list = (qmi_client_get_service_list_fn)dlsym(cci, "qmi_client_get_service_list");
-    qmi_client_init_fn fn_init = (qmi_client_init_fn)dlsym(cci, "qmi_client_init");
-    qmi_client_send_msg_sync_fn fn_send = (qmi_client_send_msg_sync_fn)dlsym(cci, "qmi_client_send_msg_sync");
-    qmi_client_release_fn fn_rel = (qmi_client_release_fn)dlsym(cci, "qmi_client_release");
+    get_svc_obj_fn get_obj = (get_svc_obj_fn)dlsym(ctx->svc, svc_sym);
+    qmi_client_notifier_init_fn fn_notif = (qmi_client_notifier_init_fn)dlsym(ctx->cci, "qmi_client_notifier_init");
+    qmi_client_get_service_list_fn fn_list = (qmi_client_get_service_list_fn)dlsym(ctx->cci, "qmi_client_get_service_list");
+    qmi_client_init_fn fn_init = (qmi_client_init_fn)dlsym(ctx->cci, "qmi_client_init");
+    qmi_client_send_msg_sync_fn fn_send = (qmi_client_send_msg_sync_fn)dlsym(ctx->cci, "qmi_client_send_msg_sync");
+    ctx->release = (qmi_client_release_fn)dlsym(ctx->cci, "qmi_client_release");
 
-    if (!get_obj || !fn_notif || !fn_list || !fn_init || !fn_send || !fn_rel) {
+    if (!get_obj || !fn_notif || !fn_list || !fn_init || !fn_send || !ctx->release) {
         snprintf(err, err_sz, "missing QMI CCI symbol");
-        return -1;
+        goto fail;
     }
 
     qmi_idl_service_object_type obj = get_obj(maj, min, tool);
     if (!obj) {
         snprintf(err, err_sz, "%s(%d,%d,%d) returned NULL", svc_sym, maj, min, tool);
-        return -1;
+        goto fail;
     }
 
-    static qmi_cci_os_signal_type os_notif, os_cli;
-    memset(&os_notif, 0, sizeof(os_notif));
-    memset(&os_cli, 0, sizeof(os_cli));
-
-    qmi_client_type notifier = NULL, client = NULL;
-    fn_notif(obj, &os_notif, &notifier);
+    int rc = fn_notif(obj, &ctx->os_notif, &ctx->notifier);
+    if (rc != 0 || !ctx->notifier) {
+        snprintf(err, err_sz, "qmi_client_notifier_init rc=%d", rc);
+        goto fail;
+    }
 
     qmi_service_info infos[8];
     unsigned int num_entries = 8, num_services = 0;
-    int rc = -1;
+    rc = -1;
     for (int retry = 0; retry < 15; retry++) {
         num_entries = 8;
         num_services = 0;
@@ -175,25 +187,21 @@ static int open_qmi_service(const char *svc_lib, const char *svc_sym,
         usleep(100000);
     }
     if (rc != 0 || num_entries == 0) {
-        if (notifier) fn_rel(notifier);
         snprintf(err, err_sz, "qmi_client_get_service_list rc=%d entries=%u", rc, num_entries);
-        return -1;
+        goto fail;
     }
 
-    rc = fn_init(&infos[0], obj, NULL, NULL, &os_cli, &client);
-    if (rc != 0 || !client) {
-        if (notifier) fn_rel(notifier);
+    rc = fn_init(&infos[0], obj, NULL, NULL, &ctx->os_cli, &ctx->client);
+    if (rc != 0 || !ctx->client) {
         snprintf(err, err_sz, "qmi_client_init rc=%d", rc);
-        return -1;
+        goto fail;
     }
 
-    *out_cci_dl = cci;
-    *out_svc_dl = svc;
-    *out_Notifier = notifier;
-    *out_Client = client;
-    *out_send = fn_send;
-    *out_rel = fn_rel;
+    ctx->send = fn_send;
     return 0;
+fail:
+    close_qmi_service(ctx);
+    return -1;
 }
 
 /* -------------------- 1. Session-AMBR & 5QI / QCI -------------------- */
@@ -278,7 +286,7 @@ static void decode_apn_labels(const uint8_t *tbody, int tlen, char *out_buf, siz
 }
 
 static bool parse_5gsm_nas_blob(const uint8_t *p, int len, AmbrInfo *out) {
-    if (!p || len < 0x24)
+    if (!p || !out || len < 0x1a)
         return false;
     /* Match zte_topsw_data 0x25d4c..0x25ef0 layout (0xB800 5GSM OTA) */
     uint8_t msg_type = p[0x16];
@@ -401,7 +409,7 @@ static double lte_apn_ambr_mbps(uint8_t base_b, uint8_t ext_b, uint8_t ext2_b) {
 
 static bool parse_lte_esm_blob(const uint8_t *p, int len, AmbrInfo *out) {
     /* Match zte_topsw_data 0x264dc..0x26920 (0xB0E2 LTE ESM 0xC1 Activate Default EPS Bearer) */
-    if (!p || len < 0x1A)
+    if (!p || !out || len < 0x14)
         return false;
     uint8_t msg_type = p[0x12];
     if (msg_type != 0xC1)
@@ -412,13 +420,13 @@ static bool parse_lte_esm_blob(const uint8_t *p, int len, AmbrInfo *out) {
 
     int ebi = (p[0x10] >> 4) & 0x0F;
     int qlen = p[0x13];
-    if (qlen < 1 || 0x14 + qlen + 1 >= len)
+    if (qlen < 1 || qlen > len - 0x14 - 1)
         return false;
     int qci = p[0x14];
 
     int pos = 0x14 + qlen;
     int apn_len = p[pos++];
-    if (apn_len < 0 || pos + apn_len >= len)
+    if (apn_len > len - pos - 1)
         return false;
     decode_apn_labels(p + pos, apn_len, out->dnn, sizeof(out->dnn));
     pos += apn_len;
@@ -426,7 +434,7 @@ static bool parse_lte_esm_blob(const uint8_t *p, int len, AmbrInfo *out) {
     /* PDN address LV */
     if (pos >= len) return false;
     int pdn_len = p[pos++];
-    if (pos + pdn_len > len) return false;
+    if (pdn_len == 0 || pdn_len > len - pos) return false;
     pos += pdn_len;
 
     double dl = 0.0, ul = 0.0;
@@ -477,6 +485,19 @@ static bool parse_lte_esm_blob(const uint8_t *p, int len, AmbrInfo *out) {
     return true;
 }
 
+/* Decoded B31 vendor response, payload at +8 and result at +0x404.
+ * Keep the firmware's smaller zlog payload ceiling at the zlog call sites. */
+static bool zte_response_ok(int rc, const uint8_t *resp, size_t size) {
+    return !rc && resp && size >= 0x406 && !resp[0x404] && !resp[0x405];
+}
+
+static int zte_response_len(int rc, const uint8_t *resp, size_t size) {
+    if (!zte_response_ok(rc, resp, size)) return -1;
+    uint32_t n = get_le32(resp + 4);
+    if (n > size - 8 || n > 0x404 - 8) return -1;
+    return (int)n;
+}
+
 static int zte_arm_zlog_ids_cli(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send,
                                 const uint16_t *ids, size_t count) {
     if (!ids || count == 0 || count > 64) return -1;
@@ -494,9 +515,7 @@ static int zte_arm_zlog_ids_cli(qmi_client_type cli, qmi_client_send_msg_sync_fn
     for (size_t i = 0; i < count; i++)
         memcpy(req + 9 + i * 2, &ids[i], 2);
     int rc = fn_send(cli, 0x000D, req, 0x408, resp, 0x40c, 4000);
-    uint16_t qres = 0;
-    memcpy(&qres, resp + 0x404, 2);
-    return (rc == 0 && qres == 0) ? 0 : -1;
+    return zte_response_ok(rc, resp, sizeof(resp)) ? 0 : -1;
 }
 
 static int zte_arm_zlog_switch_cli(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send) {
@@ -505,13 +524,26 @@ static int zte_arm_zlog_switch_cli(qmi_client_type cli, qmi_client_send_msg_sync
     return zte_arm_zlog_ids_cli(cli, fn_send, ids, 2);
 }
 
+#ifndef SIG_CAPTURE_LOCK
 #define SIG_CAPTURE_LOCK   "/tmp/u60-signaling.lock"
+#endif
 #define SIG_CLIENT_ACTIVE  "/tmp/u60-signaling.active"
+
+static int open_capture_lock(void) {
+    struct stat st;
+    int fd = open(SIG_CAPTURE_LOCK, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
+    if (fd >= 0 && (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+                    st.st_nlink != 1 || fchmod(fd, 0600))) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
 
 static int zte_arm_ambr_if_idle(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send) {
     /* The capture's mask already includes both AMBR IDs. An independent
      * AMBR refresh must not replace it while the capture holds this lock. */
-    int fd = open(SIG_CAPTURE_LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int fd = open_capture_lock();
     if (fd < 0) return -1;
     int rc;
     if (flock(fd, LOCK_SH | LOCK_NB) == 0)
@@ -523,20 +555,16 @@ static int zte_arm_ambr_if_idle(qmi_client_type cli, qmi_client_send_msg_sync_fn
 }
 
 static int cmd_arm_ambr(void) {
-    void *cci = NULL, *svc = NULL;
-    qmi_client_type notif = NULL, cli = NULL;
-    qmi_client_send_msg_sync_fn fn_send = NULL;
-    qmi_client_release_fn fn_rel = NULL;
+    QmiContext qmi = {0};
     char err[256] = {0};
 
     if (open_qmi_service("libzteqmi.so", "zte_qmi_get_service_object_internal_v01",
-                         1, 3, 5, &cci, &svc, &notif, &cli, &fn_send, &fn_rel, err, sizeof(err)) != 0) {
+                         1, 3, 5, &qmi, err, sizeof(err)) != 0) {
         printf("{\"ok\":false,\"error\":\"%s\"}\n", err);
         return 1;
     }
-    int r = zte_arm_ambr_if_idle(cli, fn_send);
-    fn_rel(cli);
-    if (notif) fn_rel(notif);
+    int r = zte_arm_ambr_if_idle(qmi.client, qmi.send);
+    close_qmi_service(&qmi);
     printf("{\"ok\":%s}\n", r == 0 ? "true" : "false");
     return r == 0 ? 0 : 1;
 }
@@ -547,101 +575,66 @@ static bool is_ims_dnn(const char *dnn) {
            (dnn[3] == '\0' || dnn[3] == '.');
 }
 
+/* Higher ranks win even if a less specific slot has a newer modem timestamp. */
+static int ambr_dnn_rank(const AmbrInfo *info) {
+    if (is_ims_dnn(info->dnn)) return 0;
+    return info->dnn[0] ? 2 : 1;
+}
+
+static bool ambr_prefer(const AmbrInfo *cand, unsigned slot, const AmbrInfo *best,
+                        unsigned best_slot) {
+    if (!cand->valid) return false;
+    if (!best->valid) return true;
+    int rank = ambr_dnn_rank(cand), other = ambr_dnn_rank(best);
+    if (rank != other) return rank > other;
+    if (cand->diag_ts != best->diag_ts) return cand->diag_ts > best->diag_ts;
+    return slot < best_slot;
+}
+
 static int cmd_ambr(void) {
-    AmbrInfo info;
-    AmbrInfo ims_fb;
-    memset(&info, 0, sizeof(info));
-    memset(&ims_fb, 0, sizeof(ims_fb));
-
-    void *cci = NULL, *svc = NULL;
-    qmi_client_type notif = NULL, cli = NULL;
-    qmi_client_send_msg_sync_fn fn_send = NULL;
-    qmi_client_release_fn fn_rel = NULL;
+    static const struct { uint16_t id; uint8_t type; } slots[] = {
+        {0xB800, 1}, {0xB800, 2}, {0xB0E2, 5}
+    };
+    AmbrInfo info = {0};
+    unsigned best_slot = 0;
+    QmiContext qmi = {0};
     char err[256] = {0};
-
     if (open_qmi_service("libzteqmi.so", "zte_qmi_get_service_object_internal_v01",
-                         1, 3, 5, &cci, &svc, &notif, &cli, &fn_send, &fn_rel, err, sizeof(err)) == 0) {
-        bool any_blob = false;
-
-        /* 1. 5G SA PDU Session Establishment Accept (0xB800, logtype 1 & 2) */
-        for (int logtype = 1; logtype <= 2; logtype++) {
-            uint8_t req[0x408];
-            uint8_t resp[0x40c];
-            memset(req, 0, sizeof(req));
-            memset(resp, 0, sizeof(resp));
-
-            uint32_t subcmd = 0x13;
-            uint32_t buflen = 0x400;
-            uint16_t nvid = 0xB800;
-            memcpy(req + 0, &subcmd, 4);
-            memcpy(req + 4, &buflen, 4);
-            memcpy(req + 8, &nvid, 2);
-            req[10] = (uint8_t)logtype;
-
-            int rc = fn_send(cli, 0x000D, req, 0x408, resp, 0x40c, 3000);
-            uint32_t rlen = 0;
-            memcpy(&rlen, resp + 0x04, 4);
-            if (rc == 0 && rlen > 0x20 && rlen <= 0x3f8) {
-                any_blob = true;
-                AmbrInfo cand;
-                memset(&cand, 0, sizeof(cand));
-                if (parse_5gsm_nas_blob(resp + 0x08, (int)rlen, &cand)) {
-                    if (!is_ims_dnn(cand.dnn)) {
-                        if (!info.valid || cand.diag_ts >= info.diag_ts)
-                            info = cand;
-                    } else if (!ims_fb.valid || cand.diag_ts >= ims_fb.diag_ts) {
-                        ims_fb = cand;
-                    }
-                }
+                         1, 3, 5, &qmi, err, sizeof(err)) == 0) {
+        bool all_empty = true;
+        for (unsigned i = 0; i < sizeof(slots) / sizeof(slots[0]); i++) {
+            uint8_t req[0x408] = {0}, resp[0x40c] = {0};
+            int off = 0;
+            put_le32(req, &off, 0x13);
+            put_le32(req, &off, 0x400);
+            req[8] = (uint8_t)slots[i].id;
+            req[9] = (uint8_t)(slots[i].id >> 8);
+            req[10] = slots[i].type;
+            int rc = qmi.send(qmi.client, 0x000D, req, sizeof(req), resp, sizeof(resp), 3000);
+            int n = zte_response_len(rc, resp, sizeof(resp));
+            if (n != 0) all_empty = false;
+            if (n < 12 || n > 0x3f8 || resp[10] != req[8] || resp[11] != req[9]) continue;
+            AmbrInfo cand = {0};
+            bool parsed = slots[i].id == 0xB800 ? parse_5gsm_nas_blob(resp + 8, n, &cand)
+                                                : parse_lte_esm_blob(resp + 8, n, &cand);
+            if (parsed && ambr_prefer(&cand, i, &info, best_slot)) {
+                info = cand;
+                best_slot = i;
             }
         }
-
-        /* 2. 4G LTE / 5G NSA Default EPS Bearer Context (0xB0E2, logtype 5) */
-        {
-            uint8_t req[0x408];
-            uint8_t resp[0x40c];
-            memset(req, 0, sizeof(req));
-            memset(resp, 0, sizeof(resp));
-
-            uint32_t subcmd = 0x13;
-            uint32_t buflen = 0x400;
-            uint16_t nvid = 0xB0E2;
-            memcpy(req + 0, &subcmd, 4);
-            memcpy(req + 4, &buflen, 4);
-            memcpy(req + 8, &nvid, 2);
-            req[10] = 5;
-
-            int rc = fn_send(cli, 0x000D, req, 0x408, resp, 0x40c, 3000);
-            uint32_t rlen = 0;
-            memcpy(&rlen, resp + 0x04, 4);
-            if (rc == 0 && rlen > 0x18 && rlen <= 0x3f8) {
-                any_blob = true;
-                AmbrInfo cand;
-                memset(&cand, 0, sizeof(cand));
-                if (parse_lte_esm_blob(resp + 0x08, (int)rlen, &cand)) {
-                    if (!is_ims_dnn(cand.dnn)) {
-                        if (!info.valid || cand.diag_ts > info.diag_ts)
-                            info = cand;
-                    } else if (!ims_fb.valid || cand.diag_ts > ims_fb.diag_ts) {
-                        ims_fb = cand;
-                    }
-                }
-            }
-        }
-
-        /* Always ensure zlog switch stays armed if MPSS had nothing buffered yet */
-        if (!any_blob)
-            zte_arm_ambr_if_idle(cli, fn_send);
-
-        fn_rel(cli);
-        if (notif) fn_rel(notif);
+        if (all_empty) zte_arm_ambr_if_idle(qmi.client, qmi.send);
+        close_qmi_service(&qmi);
     }
 
     /* NOTE: Never read /proc/1/root/data/logfs/key.log — that static stock-firmware
      * file belongs to whatever old SIM was booted in ZTE stock OS and causes stale
      * QCI/AMBR carry-over across SIM hot-swaps! */
 
-    printf("{\"ok\":%s,\"qci\":%d,\"qci2\":%d,\"dl_mbps\":%.2f,\"ul_mbps\":%.2f,"
+    const char *kind = !info.valid || !info.dnn[0] ? "unknown" :
+                       is_ims_dnn(info.dnn) ? "ims" : "data";
+    if (info.valid && is_ims_dnn(info.dnn)) memset(&info, 0, sizeof(info));
+    printf("{\"metrics_valid\":%s,\"dnn_kind\":\"%s\",", info.valid ? "true" : "false", kind);
+    printf("\"ok\":%s,\"qci\":%d,\"qci2\":%d,\"dl_mbps\":%.2f,\"ul_mbps\":%.2f,"
            "\"pdu_session_id\":%d,\"dnn\":",
            info.valid ? "true" : "false",
            info.qci, info.qci2, info.dl_mbps, info.ul_mbps,
@@ -672,14 +665,11 @@ static int cmd_ca_info(bool dump_raw) {
     static const int nr_bw_tbl[17] = {
         5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 200, 400
     };
-    void *cci = NULL, *svc = NULL;
-    qmi_client_type notif = NULL, cli = NULL;
-    qmi_client_send_msg_sync_fn fn_send = NULL;
-    qmi_client_release_fn fn_rel = NULL;
+    QmiContext qmi = {0};
     char err[256] = {0};
 
     if (open_qmi_service("libzteqmi.so", "zte_qmi_get_service_object_internal_v01",
-                         1, 3, 5, &cci, &svc, &notif, &cli, &fn_send, &fn_rel, err, sizeof(err)) != 0) {
+                         1, 3, 5, &qmi, err, sizeof(err)) != 0) {
         printf("{\"ok\":false,\"error\":\"%s\",\"nr_sccs\":[],\"lte_sccs\":[]}\n", err);
         return 0;
     }
@@ -710,21 +700,18 @@ static int cmd_ca_info(bool dump_raw) {
     memset(resp_nr, 0, sizeof(resp_nr));
     uint32_t subcmd = 0x24;
     memcpy(req, &subcmd, 4);
-    int rc_nr = fn_send(cli, 0x000B, req, 0x408, resp_nr, 0x40c, 2500);
-    uint16_t qres_nr = 0;
-    uint32_t rlen_nr = 0;
-    memcpy(&qres_nr, resp_nr + 0x404, 2);
-    memcpy(&rlen_nr, resp_nr + 0x04, 4);
+    int rc_nr = qmi.send(qmi.client, 0x000B, req, 0x408, resp_nr, 0x40c, 2500);
+    int rlen_nr = zte_response_len(rc_nr, resp_nr, sizeof(resp_nr));
 
     int16_t nr_pcc_rssi10 = 0;
-    if (rc_nr == 0 && qres_nr == 0 && rlen_nr >= 0x8b)
+    if (rlen_nr >= 0x8b)
         memcpy(&nr_pcc_rssi10, resp_nr + 0x08 + 0x0e, 2);
 
     printf("{\"ok\":true,\"nr_pcc_rssi\":");
     print_json_opt_tenth(nr_pcc_rssi10, -1200, -200, false);
     printf(",\"nr_sccs\":[");
     int nr_emitted = 0;
-    if (rc_nr == 0 && qres_nr == 0 && rlen_nr >= 0x8b) {
+    if (rlen_nr >= 0x8b) {
         const uint8_t *p = resp_nr + 0x08;
         int scc_num = p[0x8a];
         if (scc_num > 5) scc_num = 5;
@@ -783,14 +770,11 @@ static int cmd_ca_info(bool dump_raw) {
     memset(resp_lte, 0, sizeof(resp_lte));
     subcmd = 0x25;
     memcpy(req, &subcmd, 4);
-    int rc_lte = fn_send(cli, 0x000B, req, 0x408, resp_lte, 0x40c, 2500);
-    uint16_t qres_lte = 0;
-    uint32_t rlen_lte = 0;
-    memcpy(&qres_lte, resp_lte + 0x404, 2);
-    memcpy(&rlen_lte, resp_lte + 0x04, 4);
+    int rc_lte = qmi.send(qmi.client, 0x000B, req, 0x408, resp_lte, 0x40c, 2500);
+    int rlen_lte = zte_response_len(rc_lte, resp_lte, sizeof(resp_lte));
 
     int lte_emitted = 0;
-    if (rc_lte == 0 && qres_lte == 0 && rlen_lte >= 0xb5) {
+    if (rlen_lte >= 0xb5) {
         const uint8_t *p = resp_lte + 0x08;
         int scc_num = p[0x60];
         if (scc_num > 6) scc_num = 6;
@@ -830,17 +814,16 @@ static int cmd_ca_info(bool dump_raw) {
         }
     }
     if (dump_raw) {
-        printf("],\"nr_raw_len\":%u,\"nr_raw\":", rlen_nr);
-        print_hex_bytes(resp_nr + 0x08, (rlen_nr <= 0x8b && rlen_nr > 0) ? rlen_nr : 0x8b);
-        printf(",\"lte_raw_len\":%u,\"lte_raw\":", rlen_lte);
-        print_hex_bytes(resp_lte + 0x08, (rlen_lte <= 0xb5 && rlen_lte > 0) ? rlen_lte : 0xb5);
+        printf("],\"nr_raw_len\":%u,\"nr_raw\":", (unsigned)(rlen_nr > 0 ? rlen_nr : 0));
+        print_hex_bytes(resp_nr + 0x08, rlen_nr <= 0 ? 0 : rlen_nr < 0x8b ? rlen_nr : 0x8b);
+        printf(",\"lte_raw_len\":%u,\"lte_raw\":", (unsigned)(rlen_lte > 0 ? rlen_lte : 0));
+        print_hex_bytes(resp_lte + 0x08, rlen_lte <= 0 ? 0 : rlen_lte < 0xb5 ? rlen_lte : 0xb5);
         printf("}\n");
     } else {
         printf("]}\n");
     }
 
-    fn_rel(cli);
-    if (notif) fn_rel(notif);
+    close_qmi_service(&qmi);
     return 0;
 }
 
@@ -865,14 +848,11 @@ static uint32_t nr_band_default_scs_enum(uint32_t band, uint32_t arfcn) {
 }
 
 static int cmd_cell_lock_lte(bool lock, uint16_t pci, uint32_t earfcn) {
-    void *cci = NULL, *svc = NULL;
-    qmi_client_type notif = NULL, cli = NULL;
-    qmi_client_send_msg_sync_fn fn_send = NULL;
-    qmi_client_release_fn fn_rel = NULL;
+    QmiContext qmi = {0};
     char err[256] = {0};
 
     if (open_qmi_service("libqmiservices.so", "nas_get_service_object_internal_v01",
-                         1, 409, 6, &cci, &svc, &notif, &cli, &fn_send, &fn_rel, err, sizeof(err)) != 0) {
+                         1, 409, 6, &qmi, err, sizeof(err)) != 0) {
         printf("{\"ok\":false,\"error\":\"%s\"}\n", err);
         return 1;
     }
@@ -892,13 +872,12 @@ static int cmd_cell_lock_lte(bool lock, uint16_t pci, uint32_t earfcn) {
     req[0x1e4] = 1;
     req[0x1e5] = 1;
 
-    int rc = fn_send(cli, 0x00D8, req, 0x1e8, resp, 8, 5000);
+    int rc = qmi.send(qmi.client, 0x00D8, req, 0x1e8, resp, 8, 5000);
     uint32_t qres = 0, qerr = 0;
     memcpy(&qres, resp + 0, 4);
     memcpy(&qerr, resp + 4, 4);
 
-    fn_rel(cli);
-    if (notif) fn_rel(notif);
+    close_qmi_service(&qmi);
 
     if (rc != 0 || qres != 0) {
         printf("{\"ok\":false,\"rc\":%d,\"qmi_result\":%u,\"qmi_error\":%u}\n", rc, qres, qerr);
@@ -911,10 +890,7 @@ static int cmd_cell_lock_lte(bool lock, uint16_t pci, uint32_t earfcn) {
 }
 
 static int cmd_cell_lock_nr(bool lock, uint16_t pci, uint32_t arfcn, uint32_t scs_khz, uint32_t explicit_band) {
-    void *cci = NULL, *svc = NULL;
-    qmi_client_type notif = NULL, cli = NULL;
-    qmi_client_send_msg_sync_fn fn_send = NULL;
-    qmi_client_release_fn fn_rel = NULL;
+    QmiContext qmi = {0};
     char err[256] = {0};
 
     uint32_t band = 0;
@@ -944,7 +920,7 @@ static int cmd_cell_lock_nr(bool lock, uint16_t pci, uint32_t arfcn, uint32_t sc
     }
 
     if (open_qmi_service("libqmiservices.so", "nas_get_service_object_internal_v01",
-                         1, 409, 6, &cci, &svc, &notif, &cli, &fn_send, &fn_rel, err, sizeof(err)) == 0) {
+                         1, 409, 6, &qmi, err, sizeof(err)) == 0) {
         uint8_t req[0xd68];
         uint8_t resp[16];
         memset(req, 0, sizeof(req));
@@ -966,7 +942,7 @@ static int cmd_cell_lock_nr(bool lock, uint16_t pci, uint32_t arfcn, uint32_t sc
             memcpy(req + 0x18, bmask, sizeof(bmask));
         }
 
-        int rc = fn_send(cli, 0x010E, req, 0xd68, resp, 8, 5000);
+        int rc = qmi.send(qmi.client, 0x010E, req, 0xd68, resp, 8, 5000);
         uint32_t qres = 0, qerr = 0;
         memcpy(&qres, resp + 0, 4);
         memcpy(&qerr, resp + 4, 4);
@@ -976,33 +952,28 @@ static int cmd_cell_lock_nr(bool lock, uint16_t pci, uint32_t arfcn, uint32_t sc
             bmask77[(77 - 1) / 64] |= (1ULL << ((77 - 1) % 64));
             memcpy(req + 0x18, bmask77, sizeof(bmask77));
             memset(resp, 0, sizeof(resp));
-            rc = fn_send(cli, 0x010E, req, 0xd68, resp, 8, 5000);
+            rc = qmi.send(qmi.client, 0x010E, req, 0xd68, resp, 8, 5000);
             memcpy(&qres, resp + 0, 4);
             memcpy(&qerr, resp + 4, 4);
             if (rc == 0 && qres == 0) band = 77;
         }
 
-        fn_rel(cli);
-        if (notif) fn_rel(notif);
+        close_qmi_service(&qmi);
 
         if (rc == 0 && qres == 0) {
             if (!lock) {
                 /* Match zte_topsw_nwinfo 0x3f80c..0x3f824: also clear ZTE pci_lock_info EFS via 0x000B req_id=0x23 */
-                void *zcci2 = NULL, *zsvc2 = NULL;
-                qmi_client_type znotif2 = NULL, zcli2 = NULL;
-                qmi_client_send_msg_sync_fn zfn_send2 = NULL;
-                qmi_client_release_fn zfn_rel2 = NULL;
+                QmiContext zte2 = {0};
                 char zerr2[128] = {0};
                 if (open_qmi_service("libzteqmi.so", "zte_qmi_get_service_object_internal_v01",
-                                     1, 3, 5, &zcci2, &zsvc2, &znotif2, &zcli2, &zfn_send2, &zfn_rel2, zerr2, sizeof(zerr2)) == 0) {
+                                     1, 3, 5, &zte2, zerr2, sizeof(zerr2)) == 0) {
                     uint8_t zreq2[0x408] = {0}, zresp2[0x40c] = {0};
                     uint32_t rid = 0x23U, rlen = 0x14U, cinfo[5] = {4U, 1U, 1U, 1U, 1U};
                     memcpy(zreq2 + 0x00, &rid, 4);
                     memcpy(zreq2 + 0x04, &rlen, 4);
                     memcpy(zreq2 + 0x08, cinfo, sizeof(cinfo));
-                    (void)zfn_send2(zcli2, 0x000B, zreq2, sizeof(zreq2), zresp2, sizeof(zresp2), 3000);
-                    zfn_rel2(zcli2);
-                    if (znotif2) zfn_rel2(znotif2);
+                    (void)zte2.send(zte2.client, 0x000B, zreq2, sizeof(zreq2), zresp2, sizeof(zresp2), 3000);
+                    close_qmi_service(&zte2);
                 }
             }
             printf("{\"ok\":true,\"via\":\"qmi_nas\",\"rat\":\"NR5G\",\"locked\":%s,\"pci\":%u,\"arfcn\":%u,\"scs\":%u,\"band\":%u}\n",
@@ -1015,14 +986,11 @@ static int cmd_cell_lock_nr(bool lock, uint16_t pci, uint32_t arfcn, uint32_t sc
      * MPSS handler 0xbc6718d0 writes exact 12-byte /nv/item_files/modem/nr5g/RRC/pci_lock_info
      *   { uint32_t pci, uint32_t arfcn, uint16_t scs_enum, uint16_t (band - 1) }
      * for lock, or unlinks pci_lock_info + pci_lock_info_Subscription01 when {1,1,1,1} is passed. */
-    void *zcci = NULL, *zsvc = NULL;
-    qmi_client_type znotif = NULL, zcli = NULL;
-    qmi_client_send_msg_sync_fn zfn_send = NULL;
-    qmi_client_release_fn zfn_rel = NULL;
+    QmiContext zte = {0};
     char zerr[256] = {0};
 
     if (open_qmi_service("libzteqmi.so", "zte_qmi_get_service_object_internal_v01",
-                         1, 3, 5, &zcci, &zsvc, &znotif, &zcli, &zfn_send, &zfn_rel, zerr, sizeof(zerr)) != 0) {
+                         1, 3, 5, &zte, zerr, sizeof(zerr)) != 0) {
         printf("{\"ok\":false,\"error\":\"%s\"}\n", zerr);
         return 1;
     }
@@ -1051,13 +1019,12 @@ static int cmd_cell_lock_nr(bool lock, uint16_t pci, uint32_t arfcn, uint32_t sc
     memcpy(zreq + 0x04, &req_len, 4);
     memcpy(zreq + 0x08, cellinfo, sizeof(cellinfo));
 
-    int zrc = zfn_send(zcli, 0x000B, zreq, sizeof(zreq), zresp, sizeof(zresp), 4000);
+    int zrc = zte.send(zte.client, 0x000B, zreq, sizeof(zreq), zresp, sizeof(zresp), 4000);
     uint16_t zqres = 0, zqerr = 0;
     memcpy(&zqres, zresp + 0x404, 2);
     memcpy(&zqerr, zresp + 0x408, 2);
 
-    zfn_rel(zcli);
-    if (znotif) zfn_rel(znotif);
+    close_qmi_service(&zte);
 
     if (zrc != 0 || zqres != 0) {
         printf("{\"ok\":false,\"rc\":%d,\"qmi_result\":%u,\"qmi_error\":%u}\n", zrc, zqres, zqerr);
@@ -2983,11 +2950,8 @@ static void poll_zte_ca_sccs(qmi_client_type cli, qmi_client_send_msg_sync_fn fn
     uint32_t subcmd = 0x24;
     memcpy(req, &subcmd, 4);
     if (fn_send(cli, 0x000B, req, 0x408, resp, 0x40c, 900) == 0) {
-        uint16_t qres = 0;
-        uint32_t rlen = 0;
-        memcpy(&qres, resp + 0x404, 2);
-        memcpy(&rlen, resp + 0x04, 4);
-        if (qres == 0 && rlen >= 0x8b) {
+        int rlen = zte_response_len(0, resp, sizeof(resp));
+        if (rlen >= 0x8b) {
             const uint8_t *p = resp + 0x08;
             int scc_num = p[0x8a];
             if (scc_num > 5) scc_num = 5;
@@ -3034,11 +2998,8 @@ static void poll_zte_ca_sccs(qmi_client_type cli, qmi_client_send_msg_sync_fn fn
     subcmd = 0x25;
     memcpy(req, &subcmd, 4);
     if (fn_send(cli, 0x000B, req, 0x408, resp, 0x40c, 900) == 0) {
-        uint16_t qres = 0;
-        uint32_t rlen = 0;
-        memcpy(&qres, resp + 0x404, 2);
-        memcpy(&rlen, resp + 0x04, 4);
-        if (qres == 0 && rlen >= 0xb5) {
+        int rlen = zte_response_len(0, resp, sizeof(resp));
+        if (rlen >= 0xb5) {
             const uint8_t *p = resp + 0x08;
             int scc_num = p[0x60];
             if (scc_num > 6) scc_num = 6;
@@ -3391,13 +3352,10 @@ static int cmd_stream_neighbors(const char *out_json, const char *active_file, i
     diag_callback_send_data_hdlc_fn pSendHdlc = dh ? (diag_callback_send_data_hdlc_fn)dlsym(dh, "diag_callback_send_data_hdlc") : NULL;
 
     /* Also open ZTE QMI 0x000B client once for zero-overhead active CA SCell polling */
-    void *zte_cci = NULL, *zte_svc = NULL;
-    qmi_client_type zte_notif = NULL, zte_cli = NULL;
-    qmi_client_send_msg_sync_fn zte_send = NULL;
-    qmi_client_release_fn zte_rel = NULL;
+    QmiContext zte = {0};
     char zte_err[128] = {0};
     open_qmi_service("libzteqmi.so", "zte_qmi_get_service_object_internal_v01",
-                     1, 3, 5, &zte_cci, &zte_svc, &zte_notif, &zte_cli, &zte_send, &zte_rel,
+                     1, 3, 5, &zte,
                      zte_err, sizeof(zte_err));
 
     bool diag_ok = false;
@@ -3446,7 +3404,7 @@ static int cmd_stream_neighbors(const char *out_json, const char *active_file, i
         uint64_t qmi_interval = in_sweep ? 900ULL : 2000ULL;
         if (now_ms - last_qmi_poll >= qmi_interval) {
             poll_qmi_cell_location();
-            poll_zte_ca_sccs(zte_cli, zte_send);
+            poll_zte_ca_sccs(zte.client, zte.send);
             last_qmi_poll = now_ms;
         }
         /* Re-send QSH subscription every 5s (or 2s during deep sweep) across RRC/RAT transitions */
@@ -3463,10 +3421,7 @@ static int cmd_stream_neighbors(const char *out_json, const char *active_file, i
         usleep(in_sweep ? 500000 : 800000);
     }
 
-    if (zte_rel) {
-        if (zte_cli) zte_rel(zte_cli);
-        if (zte_notif) zte_rel(zte_notif);
-    }
+    close_qmi_service(&zte);
     if (diag_ok) {
         pSwitch(DIAG_NO_LOGGING_MODE, NULL);
         if (pDeInit) pDeInit();
@@ -3918,27 +3873,56 @@ static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_l
     }
 }
 
-static void sig_write_status(const char *path, bool running, time_t started, int duration,
+#ifndef SIG_BYTE_LIMIT
+#define SIG_BYTE_LIMIT (8ULL * 1024 * 1024)
+#endif
+typedef struct {
+    char id[65];
+    bool ready, failed;
+    unsigned long long output_bytes;
+} SigCapture;
+
+/* A fresh, private inode for every publication. Never open or truncate the
+ * existing path: readers holding the previous capture can finish safely. */
+static FILE *sig_new_file(const char *path, char tmp[PATH_MAX]) {
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1) return NULL;
+    } else if (errno != ENOENT) return NULL;
+    if (snprintf(tmp, PATH_MAX, "%s.XXXXXX", path) >= PATH_MAX) return NULL;
+    int fd = mkostemp(tmp, O_CLOEXEC);
+    if (fd < 0) return NULL;
+    FILE *fp = fdopen(fd, "w");
+    if (!fp) { close(fd); unlink(tmp); }
+    return fp;
+}
+
+static bool sig_write_status(const SigCapture *cap, const char *path, bool running, time_t started, int duration,
                              unsigned count, unsigned fragments, unsigned errors,
                              unsigned long long raw_bytes, const char *reason) {
-    char tmp[280];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *fp = fopen(tmp, "w");
-    if (!fp) return;
+    char tmp[PATH_MAX];
+    FILE *fp = sig_new_file(path, tmp);
+    if (!fp) return false;
     time_t now = time(NULL);
     long elapsed = started > 0 ? (long)(now - started) : 0;
     if (elapsed < 0) elapsed = 0;
     long remaining = duration > 0 ? (long)duration - elapsed : 0;
     if (remaining < 0) remaining = 0;
-    fprintf(fp, "{\"ok\":true,\"running\":%s,\"pid\":%d,\"started_ts\":%lld,"
+    fprintf(fp, "{\"capture_id\":\"%s\",\"capture_ready\":%s,\"output_bytes\":%llu,",
+            cap->id, cap->ready && running ? "true" : "false", cap->output_bytes);
+    fprintf(fp, "\"ok\":%s,\"running\":%s,\"pid\":%d,\"started_ts\":%lld,"
                 "\"updated_ts\":%lld,\"duration_sec\":%d,\"remaining_sec\":%ld,"
                 "\"count\":%u,\"fragments\":%u,\"errors\":%u,\"raw_bytes\":%llu,\"reason\":",
-            running ? "true" : "false", (int)getpid(), (long long)started, (long long)now,
+            cap->failed ? "false" : "true", running ? "true" : "false", (int)getpid(), (long long)started, (long long)now,
             duration, remaining, count, fragments, errors, raw_bytes);
     sig_json_escape_str(fp, reason ? reason : "");
     fprintf(fp, "}\n");
-    fclose(fp);
-    rename(tmp, path);
+    bool ok = !ferror(fp);
+    if (fclose(fp) != 0 || !ok || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return false;
+    }
+    return true;
 }
 
 static int sig_fetch_zlog(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_send,
@@ -3946,18 +3930,14 @@ static int sig_fetch_zlog(qmi_client_type cli, qmi_client_send_msg_sync_fn fn_se
     uint8_t req[0x408];
     memset(req, 0, sizeof(req));
     memset(resp, 0, 0x40c);
-    uint32_t subcmd = 0x13, buflen = 0x400, rlen = 0;
+    uint32_t subcmd = 0x13, buflen = 0x400;
     memcpy(req + 0, &subcmd, 4);
     memcpy(req + 4, &buflen, 4);
     memcpy(req + 8, &log_id, 2);
     req[10] = log_type;
     int rc = fn_send(cli, 0x000D, req, sizeof(req), resp, 0x40c, 1000);
-    uint16_t qres = 0;
-    memcpy(&qres, resp + 0x404, 2);
-    memcpy(&rlen, resp + 4, 4);
-    if (rc != 0 || (qres == 0 && rlen > SIG_ZLOG_MAX)) return -1;
-    if (qres != 0 || rlen == 0) return 0;
-    return (int)rlen;
+    int n = zte_response_len(rc, resp, 0x40c);
+    return (n > SIG_ZLOG_MAX || (n > 0 && n < 12)) ? -1 : n;
 }
 
 static SigSource *sig_actual_source(SigSource *sources, size_t nsrc, uint16_t log_id, uint8_t log_type) {
@@ -3991,20 +3971,18 @@ static bool sig_dedup_seen(SigDedupEntry *ring, size_t *ring_pos,
     return false;
 }
 
-static bool sig_status_is_running(const char *status_json) {
-    if (!status_json || !status_json[0]) return false;
-    FILE *sf = fopen(status_json, "r");
-    if (!sf) return false;
-    char sbuf[512] = {0};
-    size_t n = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
-    fclose(sf);
-    if (n == 0) return false;
-    sbuf[n] = '\0';
-    return strstr(sbuf, "\"running\":true") != NULL || strstr(sbuf, "\"running\": true") != NULL;
-}
-
 static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
-                                int duration_sec, int max_records) {
+                                int duration_sec, int max_records, const char *capture_id) {
+    SigCapture cap = {0};
+    if (capture_id) {
+        size_t n = strlen(capture_id);
+        if (!n || n >= sizeof(cap.id) || strspn(capture_id,
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != n) return 1;
+        memcpy(cap.id, capture_id, n + 1);
+    } else {
+        snprintf(cap.id, sizeof(cap.id), "%lld-%d-%llu", (long long)time(NULL),
+                 (int)getpid(), (unsigned long long)monotonic_ms());
+    }
     signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_sig);
@@ -4016,21 +3994,21 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
     if (duration_sec > 86400) duration_sec = 86400;
     if (max_records <= 0 || max_records > 20000) max_records = SIG_DEFAULT_LIMIT;
 
-    int lock_fd = open(SIG_CAPTURE_LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    int lock_fd = open_capture_lock();
     if (lock_fd < 0) {
-        printf("{\"ok\":false,\"error\":\"signaling_capture_already_running\"}\n");
+        printf("{\"ok\":false,\"error\":\"capture_lock_open_failed\"}\n");
         return 1;
     }
     if (flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
         bool locked = false;
-        if ((errno == EWOULDBLOCK || errno == EAGAIN) && !sig_status_is_running(status_json)) {
+        if (errno == EWOULDBLOCK || errno == EAGAIN) {
             for (int r = 0; r < 16; r++) {
                 usleep(50000);
                 if (flock(lock_fd, LOCK_EX | LOCK_NB) == 0) {
                     locked = true;
                     break;
                 }
-                if ((errno != EWOULDBLOCK && errno != EAGAIN) || sig_status_is_running(status_json))
+                if (errno != EWOULDBLOCK && errno != EAGAIN)
                     break;
             }
         }
@@ -4082,24 +4060,27 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
         if (!seen && arm_count < sizeof(arm_ids) / sizeof(arm_ids[0])) arm_ids[arm_count++] = sources[i].log_id;
     }
 
-    void *cci = NULL, *svc = NULL;
-    qmi_client_type notif = NULL, cli = NULL;
-    qmi_client_send_msg_sync_fn fn_send = NULL;
-    qmi_client_release_fn fn_rel = NULL;
+    QmiContext qmi = {0};
     char err[256] = {0};
     time_t started = time(NULL);
+    if (!sig_write_status(&cap, status_json, true, started, duration_sec, 0, 0, 0, 0, "starting")) {
+        close(lock_fd);
+        puts("{\"ok\":false,\"error\":\"status_write_failed\"}");
+        return 1;
+    }
     if (open_qmi_service("libzteqmi.so", "zte_qmi_get_service_object_internal_v01",
-                         1, 3, 5, &cci, &svc, &notif, &cli, &fn_send, &fn_rel,
+                         1, 3, 5, &qmi,
                          err, sizeof(err)) != 0) {
-        sig_write_status(status_json, false, started, duration_sec, 0, 0, 1, 0, err);
+        cap.failed = true;
+        sig_write_status(&cap, status_json, false, started, duration_sec, 0, 0, 1, 0, err);
         close(lock_fd);
         printf("{\"ok\":false,\"error\":\"%s\"}\n", err);
         return 1;
     }
-    sig_write_status(status_json, true, started, duration_sec, 0, 0, 0, 0, "starting");
-    if (zte_arm_zlog_ids_cli(cli, fn_send, arm_ids, arm_count) != 0) {
-        sig_write_status(status_json, false, started, duration_sec, 0, 0, 1, 0, "zlog_arm_failed");
-        fn_rel(cli); if (notif) fn_rel(notif);
+    if (zte_arm_zlog_ids_cli(qmi.client, qmi.send, arm_ids, arm_count) != 0) {
+        cap.failed = true;
+        sig_write_status(&cap, status_json, false, started, duration_sec, 0, 0, 1, 0, "zlog_arm_failed");
+        close_qmi_service(&qmi);
         close(lock_fd);
         printf("{\"ok\":false,\"error\":\"zlog_arm_failed\"}\n");
         return 1;
@@ -4109,11 +4090,13 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
     size_t dedup_pos = 0;
     memset(dedup_ring, 0, sizeof(dedup_ring));
 
+    const char *setup_error = NULL;
     /* Prime distinct query slots before opening output so stale pre-Start blobs are ignored. */
     for (size_t i = 0; i < nqueries; i++) {
         uint8_t resp[0x40c];
-        int n = sig_fetch_zlog(cli, fn_send, poll_queries[i].id, poll_queries[i].type, resp);
-        if (n < 12) continue;
+        int n = sig_fetch_zlog(qmi.client, qmi.send, poll_queries[i].id, poll_queries[i].type, resp);
+        if (n < 0) { setup_error = "zlog_prime_failed"; break; }
+        if (n == 0) continue;
         const uint8_t *raw = resp + 8;
         uint16_t aid = sig_le16(raw + 2);
         uint64_t qts = 0;
@@ -4123,16 +4106,26 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
         if (actual) sig_prime_source(actual, raw, (size_t)n);
     }
 
-    FILE *out = fopen(out_jsonl, "w");
-    if (!out) {
-        zte_arm_zlog_switch_cli(cli, fn_send);
-        sig_write_status(status_json, false, started, duration_sec, 0, 0, 1, 0, "output_open_failed");
-        fn_rel(cli); if (notif) fn_rel(notif);
+    char tmp[PATH_MAX];
+    FILE *out = NULL;
+    if (!setup_error) {
+        out = sig_new_file(out_jsonl, tmp);
+        if (!out) setup_error = "output_open_failed";
+        else if (rename(tmp, out_jsonl) != 0) {
+            fclose(out);
+            unlink(tmp);
+            setup_error = "output_open_failed";
+        }
+    }
+    if (setup_error) {
+        zte_arm_zlog_switch_cli(qmi.client, qmi.send);
+        cap.failed = true;
+        sig_write_status(&cap, status_json, false, started, duration_sec, 0, 0, 1, 0, setup_error);
+        close_qmi_service(&qmi);
         close(lock_fd);
-        printf("{\"ok\":false,\"error\":\"output_open_failed\"}\n");
+        printf("{\"ok\":false,\"error\":\"%s\"}\n", setup_error);
         return 1;
     }
-    setvbuf(out, NULL, _IOLBF, 0);
 
     static SigAssembler nr_assembler, lte_assembler;
     memset(&nr_assembler, 0, sizeof(nr_assembler));
@@ -4142,9 +4135,13 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
     const char *reason = "completed";
     uint64_t started_mono = monotonic_ms();
     uint64_t last_status = 0, last_rearm = started_mono;
-    sig_write_status(status_json, true, started, duration_sec, count, fragments, errors, raw_bytes, "running");
-
-    while (!g_stop) {
+    cap.ready = true;
+    if (!sig_write_status(&cap, status_json, true, started, duration_sec, count, fragments, errors, raw_bytes, "running")) {
+        reason = "status_write_failed";
+        cap.failed = true;
+        errors++;
+    }
+    while (!g_stop && !cap.failed) {
         uint64_t now_mono = monotonic_ms();
         if (duration_sec > 0 && now_mono - started_mono >= (uint64_t)duration_sec * 1000ULL) {
             reason = "duration";
@@ -4161,14 +4158,15 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
             }
         }
         if (now_mono - last_rearm >= 5000ULL) {
-            if (zte_arm_zlog_ids_cli(cli, fn_send, arm_ids, arm_count) != 0) errors++;
+            if (zte_arm_zlog_ids_cli(qmi.client, qmi.send, arm_ids, arm_count) != 0) errors++;
             last_rearm = now_mono;
         }
 
         bool fresh = false;
         for (size_t i = 0; i < nqueries && !g_stop; i++) {
             uint8_t resp[0x40c];
-            int fetched = sig_fetch_zlog(cli, fn_send, poll_queries[i].id, poll_queries[i].type, resp);
+            int fetched = sig_fetch_zlog(qmi.client, qmi.send, poll_queries[i].id, poll_queries[i].type, resp);
+            uint64_t recv_mono_ms = monotonic_ms();
             if (fetched < 0) { errors++; continue; }
             if (fetched < 12) continue;
             size_t rlen = (size_t)fetched;
@@ -4205,41 +4203,61 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
             struct timespec rt;
             clock_gettime(CLOCK_REALTIME, &rt);
             uint64_t ts_ms = (uint64_t)rt.tv_sec * 1000ULL + (uint64_t)rt.tv_nsec / 1000000ULL;
-            count++;
-            fprintf(out, "{\"seq\":%u,\"ts_ms\":%llu,\"qxdm_ts\":\"%016llx\","
+            char *line = NULL;
+            size_t line_len = 0;
+            FILE *record = open_memstream(&line, &line_len);
+            if (!record) { reason = "record_format_failed"; errors++; cap.failed = true; break; }
+            fprintf(record, "{\"capture_id\":\"%s\",\"recv_mono_ms\":%llu,\"seq\":%u,\"ts_ms\":%llu,\"qxdm_ts\":\"%016llx\","
                          "\"log_id\":\"%04X\",\"log_type\":%u,\"rat\":\"%s\",\"layer\":\"%s\","
                          "\"direction\":\"%s\",\"channel\":\"%s\",\"name\":\"%s\","
                          "\"version\":%u,\"pci\":%u,\"arfcn\":%u,\"pdu_id\":%u,\"segment_id\":%d,"
                          "\"record_len\":%u,\"length\":%u,\"payload_hex\":",
-                    count, (unsigned long long)ts_ms, (unsigned long long)qxdm_ts,
+                    cap.id, (unsigned long long)recv_mono_ms, count + 1, (unsigned long long)ts_ms, (unsigned long long)qxdm_ts,
                     src->log_id, src->log_type, p.rat, p.layer, p.direction, p.channel, p.name,
                     p.version, p.pci, p.arfcn, p.pdu_id, p.segment_id, (unsigned)rlen, (unsigned)p.payload_len);
-            sig_hex_json(out, p.payload, p.payload_len);
-            fprintf(out, ",\"raw_hex\":");
-            sig_hex_json(out, raw, rlen);
-            fprintf(out, "}\n");
-            fflush(out);
+            sig_hex_json(record, p.payload, p.payload_len);
+            fprintf(record, ",\"raw_hex\":");
+            sig_hex_json(record, raw, rlen);
+            fprintf(record, "}\n");
+            bool valid = !ferror(record);
+            if (fclose(record) != 0 || !valid) {
+                free(line); reason = "record_format_failed"; errors++; cap.failed = true; break;
+            }
+            if (line_len > SIG_BYTE_LIMIT - cap.output_bytes) {
+                free(line); reason = "byte_limit"; g_stop = 1; break;
+            }
+            if (write(fileno(out), line, line_len) != (ssize_t)line_len) {
+                /* Discard any trailing partial JSON record after ENOSPC. */
+                if (ftruncate(fileno(out), (off_t)cap.output_bytes) != 0) errors++;
+                free(line); reason = "output_write_failed"; errors++; cap.failed = true; break;
+            }
+            free(line);
+            cap.output_bytes += line_len;
+            count++;
             if ((int)count >= max_records) {
                 reason = "record_limit";
                 g_stop = 1;
             }
         }
-        if (monotonic_ms() - last_status >= 1000ULL) {
-            sig_write_status(status_json, true, started, duration_sec, count, fragments, errors, raw_bytes, "running");
+        if (!cap.failed && !g_stop && monotonic_ms() - last_status >= 1000ULL) {
+            if (!sig_write_status(&cap, status_json, true, started, duration_sec, count, fragments, errors, raw_bytes, "running")) {
+                reason = "status_write_failed"; errors++; cap.failed = true;
+            }
             last_status = monotonic_ms();
         }
         if (!g_stop) usleep(fresh ? 5000 : 40000);
     }
-    if (g_stop && strcmp(reason, "record_limit") != 0) reason = "stopped";
-    fclose(out);
-    zte_arm_zlog_switch_cli(cli, fn_send);
-    sig_write_status(status_json, false, started, duration_sec, count, fragments, errors, raw_bytes, reason);
-    fn_rel(cli);
-    if (notif) fn_rel(notif);
+    if (g_stop && strcmp(reason, "completed") == 0) reason = "stopped";
+    if (fclose(out) != 0) { reason = "output_write_failed"; errors++; cap.failed = true; }
+    zte_arm_zlog_switch_cli(qmi.client, qmi.send);
+    if (!sig_write_status(&cap, status_json, false, started, duration_sec, count, fragments, errors, raw_bytes, reason)) {
+        reason = "status_write_failed"; cap.failed = true;
+    }
+    close_qmi_service(&qmi);
     flock(lock_fd, LOCK_UN);
     close(lock_fd);
-    printf("{\"ok\":true,\"count\":%u,\"reason\":\"%s\"}\n", count, reason);
-    return 0;
+    printf("{\"ok\":%s,\"count\":%u,\"reason\":\"%s\"}\n", cap.failed ? "false" : "true", count, reason);
+    return cap.failed ? 1 : 0;
 }
 
 /* -------------------- 8. Onboard FM11NT082C / NTAG I2C NFC Wi-Fi Tap-to-Connect -------------------- */
@@ -4517,7 +4535,7 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "stream-neighbors") == 0 && argc >= 5) {
         return cmd_stream_neighbors(argv[2], argv[3], atoi(argv[4]));
     } else if (strcmp(cmd, "stream-signaling") == 0 && argc >= 6) {
-        return cmd_stream_signaling(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]));
+        return cmd_stream_signaling(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]), argc >= 7 ? argv[6] : NULL);
     } else if (strcmp(cmd, "nfc-set") == 0 && argc >= 3) {
         bool en = (strcmp(argv[2], "1") == 0 || strcmp(argv[2], "true") == 0);
         const char *ssid = (argc >= 4) ? argv[3] : "ZTE_U60Pro";
