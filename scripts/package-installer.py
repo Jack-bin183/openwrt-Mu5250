@@ -322,6 +322,10 @@ def main():
         elif p.is_file():
             overlay_files[rel] = p
 
+    compiled_runtime = os.environ.get("U60_SIGNALING_RUNTIME_ZIP")
+    if compiled_runtime:
+        overlay_files['usr/lib/u60-signaling/pycrate.zip'] = pathlib.Path(compiled_runtime)
+
     replaced_paths = (
         set(overlay_files.keys())
         | set(overlay_symlinks.keys())

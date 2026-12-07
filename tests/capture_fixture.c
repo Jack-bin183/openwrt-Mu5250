@@ -83,6 +83,21 @@ static int send_msg(void *h, unsigned msg, void *request, unsigned req_sz,
     FILE *fp = fopen("status", "r"); char buf[512];
     assert(fp && fgets(buf, sizeof(buf), fp)); fclose(fp);
     assert(strstr(buf, "\"capture_ready\":true"));
+    if (is_case("session")) {
+        /* Input is the on-air NAS PDU. Supply the NR OTA header just as a
+         * device read would, including the actual log ID in the response. */
+        FILE *nas = fopen("nas", "rb");
+        assert(nas);
+        uint8_t *raw = resp + 8;
+        size_t n = fread(raw + 19, 1, 960, nas);
+        assert(n && !ferror(nas) && feof(nas)); fclose(nas);
+        size_t total = 19 + n;
+        raw[0] = resp[4] = (uint8_t)total;
+        raw[1] = resp[5] = (uint8_t)(total >> 8);
+        raw[2] = raw[19] == 0x2e ? 0x00 : 0x0b; raw[3] = 0xb8;
+        raw[4] = (uint8_t)reads;
+        return 0;
+    }
     resp[4] = 48; resp[8] = 48; resp[10] = 0x0b; resp[11] = 0xb8;
     resp[12] = (uint8_t)reads;
     return 0;

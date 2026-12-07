@@ -299,5 +299,13 @@ OPENWRT_DIR="$OPENWRT_DIR" FT_DIR="$FT_DIR" bash "$REPO_ROOT/native-screen/build
 # Step 4: Assemble Universal Installer Bundle in dist/
 # ------------------------------------------------------------------------------
 echo "==> [4/4] Packaging universal OpenWrt installer bundle..."
+# Use the native interpreter built by the target SDK (matching target bytecode format).
+SDK_PYTHON="$OPENWRT_DIR/staging_dir/hostpkg/bin/python3"
+RUNTIME_SRC="$REPO_ROOT/rootfs-overlay/usr/lib/u60-signaling/pycrate.zip"
+if [ -x "$SDK_PYTHON" ]; then
+    "$SDK_PYTHON" -W ignore::SyntaxWarning "$REPO_ROOT/scripts/compile-signaling-runtime.py" \
+        "$RUNTIME_SRC" "$REPO_ROOT/build/pycrate-runtime.zip"
+    export U60_SIGNALING_RUNTIME_ZIP="$REPO_ROOT/build/pycrate-runtime.zip"
+fi
 python3 "$REPO_ROOT/scripts/package-installer.py" --base-url "$BASE_URL"
 echo "==> Build complete! Output artifacts are ready in $REPO_ROOT/dist/"

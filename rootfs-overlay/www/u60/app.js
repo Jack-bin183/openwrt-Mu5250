@@ -1522,6 +1522,8 @@
           </div>
         </div>
         <div class="sig-meta-grid">
+          ${rec.dnn ? `<div class="sig-meta-cell"><small>DNN</small><span>${esc(rec.dnn)}</span></div>` : ''}
+          ${Array.isArray(rec.five_qi) && rec.five_qi.length ? `<div class="sig-meta-cell"><small>5QI</small><span>${esc(rec.five_qi.join(', '))}</span></div>` : ''}
           ${det.psi != null ? `<div class="sig-meta-cell"><small>PDU 会话 ID</small><span>${esc(String(det.psi))}</span></div>` : ''}
           ${det.pti != null ? `<div class="sig-meta-cell"><small>PTI</small><span>${esc(String(det.pti))}</span></div>` : ''}
           ${det.cause_code != null ? `<div class="sig-meta-cell"><small>5GSM cause</small><span>#${esc(String(det.cause_code))} ${esc(det.cause_text || '未知原因')}</span></div>` : ''}

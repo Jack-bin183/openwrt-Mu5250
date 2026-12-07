@@ -15,6 +15,9 @@ import time
 import warnings
 import stat
 import tempfile
+import threading
+from queue import PriorityQueue
+from itertools import count
 from itertools import islice
 from contextlib import redirect_stdout
 
@@ -73,7 +76,16 @@ WORKER_IDLE_SEC = 600
 WORKER_STATUS = "/tmp/u60-signaling-decoder-status.json"
 WORKER_LOCK = "/tmp/u60-signaling-decoder.lock"
 CACHE_LIMIT = 512
-DETAIL_CACHE = {}
+CACHE_BYTES_LIMIT = 4 * 1024 * 1024
+DETAIL_CACHE = {}  # compact JSON bytes, one writer (DecodeLane)
+DETAIL_CACHE_BYTES = 0
+CACHE_LOCK = threading.Lock()
+INDEX_LOCK = threading.Lock()
+STATE_LOCK = threading.RLock()
+IPC_CLIENTS = 6
+DETAIL_SLOTS = 3
+PREWARM_MODULES = {'NAS5G': 'pycrate_mobile.NAS5G', 'NASLTE': 'pycrate_mobile.NASLTE',
+                   'NR_RRC': 'pycrate_asn1dir.RRCNR', 'LTE_RRC': 'pycrate_asn1dir.RRCLTE'}
 NAME_CACHE = {}
 NAME_CACHE_LIMIT = 2048
 NAMES_DECODE_BUDGET = 8
@@ -435,15 +447,23 @@ class CaptureIndex:
         self.identity = None
         self.offset = self.size = 0
         self.discard_line = False
+        self.prefix = b''
+        self.mtime = None
         self.entries = {}
         self.pending = False
 
     def refresh(self, handle):
         info = os.fstat(handle.fileno())
         identity = (info.st_dev, info.st_ino)
-        if self.identity != identity or info.st_size < self.size:
+        # The producer may truncate and regrow the same inode between polls.
+        # Its first record begins with capture_id. Appending preserves this prefix.
+        handle.seek(0)
+        prefix = handle.read(min(info.st_size, 256))
+        if (self.identity != identity or info.st_size < self.size or not prefix.startswith(self.prefix)
+                or (info.st_size == self.size and self.mtime != info.st_mtime_ns)):
             self.__init__()
             self.identity = identity
+        self.prefix, self.mtime = prefix, info.st_mtime_ns
         self.size = info.st_size
         handle.seek(self.offset)
         stop = min(self.size, self.offset + INDEX_BATCH)
@@ -489,25 +509,37 @@ class CaptureIndex:
 CAPTURE_INDEX = CaptureIndex()
 
 
+def lookup_record(path, sequence):
+    # Open under the lock: an fd from before a rotation must never switch the
+    # shared index back to the old generation. Release between scan batches.
+    deadline = time.monotonic() + 10
+    while True:
+        with INDEX_LOCK:
+            try:
+                with open(path, 'rb') as handle:
+                    CAPTURE_INDEX.refresh(handle)
+                    record = CAPTURE_INDEX.read(handle, sequence)
+            except FileNotFoundError:
+                CAPTURE_INDEX.__init__()
+                return None, False
+            if record is not None or not CAPTURE_INDEX.pending or time.monotonic() >= deadline:
+                return record, CAPTURE_INDEX.pending
+
+
 def load_record(path, sequence):
-    try:
-        with open(path, 'rb') as handle:
-            CAPTURE_INDEX.refresh(handle)
-            return CAPTURE_INDEX.read(handle, sequence)
-    except FileNotFoundError:
-        CAPTURE_INDEX.__init__()
-        return None
+    return lookup_record(path, sequence)[0]
 
 
 def update_worker_state(**changes):
-    WORKER_STATE.update(changes)
-    WORKER_STATE["cache_entries"] = len(DETAIL_CACHE)
-    WORKER_STATE["updated_ts"] = int(time.time())
-    with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=os.path.dirname(WORKER_STATUS),
-                                     prefix='.decoder-status-', delete=False) as handle:
-        json.dump(WORKER_STATE, handle, ensure_ascii=False)
-        handle.write('\n')
-    os.replace(handle.name, WORKER_STATUS)
+    with STATE_LOCK:
+        WORKER_STATE.update(changes)
+        WORKER_STATE["cache_entries"] = len(DETAIL_CACHE)
+        WORKER_STATE["updated_ts"] = int(time.time())
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=os.path.dirname(WORKER_STATUS),
+                                         prefix='.decoder-status-', delete=False) as handle:
+            json.dump(WORKER_STATE, handle, ensure_ascii=False)
+            handle.write('\n')
+        os.replace(handle.name, WORKER_STATUS)
 
 
 def detail_cache_key(record):
@@ -525,11 +557,21 @@ def detail_cache_key(record):
     return hashlib.sha256(raw).hexdigest()
 
 
+def cached_detail(key):
+    with CACHE_LOCK:
+        encoded = DETAIL_CACHE.get(key)
+    if encoded is not None:
+        with STATE_LOCK:
+            WORKER_STATE["cache_hits"] += 1
+        return json.loads(encoded)
+
+
 def decode_record_cached(record):
+    global DETAIL_CACHE_BYTES
     key = detail_cache_key(record)
-    if key in DETAIL_CACHE:
-        WORKER_STATE["cache_hits"] += 1
-        return DETAIL_CACHE[key], True
+    cached = cached_detail(key)
+    if cached is not None:
+        return cached, True
     try:
         with redirect_stdout(sys.stderr):
             if record.get("layer") == "RRC":
@@ -548,45 +590,104 @@ def decode_record_cached(record):
     direction = inferred_nas_direction(record)
     if direction:
         detail["direction"] = direction
-    DETAIL_CACHE[key] = detail
-    NAME_CACHE[key] = (detail.get('name'), detail.get('direction'),
-                       {k: detail[k] for k in ('psi', 'pti', 'cause_code', 'cause_text') if k in detail})
-    if len(NAME_CACHE) > NAME_CACHE_LIMIT:
-        NAME_CACHE.pop(next(iter(NAME_CACHE)))
-    while len(DETAIL_CACHE) > CACHE_LIMIT:
-        DETAIL_CACHE.pop(next(iter(DETAIL_CACHE)))
-    WORKER_STATE["decoded_records"] += 1
+    encoded = json.dumps(detail, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    with CACHE_LOCK:
+        if len(encoded) <= CACHE_BYTES_LIMIT:
+            while (len(DETAIL_CACHE) >= CACHE_LIMIT or
+                   DETAIL_CACHE_BYTES + len(encoded) > CACHE_BYTES_LIMIT):
+                DETAIL_CACHE_BYTES -= len(DETAIL_CACHE.pop(next(iter(DETAIL_CACHE))))
+            DETAIL_CACHE[key] = encoded
+            DETAIL_CACHE_BYTES += len(encoded)
+        NAME_CACHE[key] = (detail.get('name'), detail.get('direction'),
+                           {k: detail[k] for k in ('psi', 'pti', 'cause_code', 'cause_text') if k in detail})
+        if len(NAME_CACHE) > NAME_CACHE_LIMIT:
+            NAME_CACHE.pop(next(iter(NAME_CACHE)))
+    with STATE_LOCK:
+        WORKER_STATE["decoded_records"] += 1
     return detail, False
 
 
-def decode_names(path, limit):
+class DecodeLane:
+    """One pycrate owner. The IPC slots bound detail waiters and each queued record."""
+    def __init__(self):
+        self.jobs = PriorityQueue(maxsize=DETAIL_SLOTS + NAMES_DECODE_BUDGET + 2)
+        self.order = count()
+        self.detail_slots = threading.BoundedSemaphore(DETAIL_SLOTS)
+        self.names = set()
+        self.names_lock = threading.Lock()
+        self.thread = threading.Thread(target=self.run, name='pycrate')
+        self.thread.start()
+
+    def submit(self, priority, function, *args):
+        done, outcome = threading.Event(), []
+        self.jobs.put_nowait((priority, next(self.order), done, outcome, function, args))
+        return done, outcome
+
+    def run(self):
+        while True:
+            _, _, done, outcome, function, args = self.jobs.get()
+            if function is None:
+                return
+            try:
+                outcome.append(function(*args))
+            except Exception as exc:
+                outcome.append(exc)
+            finally:
+                done.set()
+            del done, outcome, function, args
+
+    def enqueue_name(self, key, record):
+        with self.names_lock:
+            if key in self.names or len(self.names) >= NAMES_DECODE_BUDGET:
+                return
+            self.names.add(key)
+        self.submit(1, self.decode_name, key, record)
+
+    def decode_name(self, key, record):
+        try:
+            decode_record_cached(record)
+        finally:
+            with self.names_lock:
+                self.names.remove(key)
+
+    def close(self):
+        self.submit(2, None)
+        self.thread.join()
+
+
+def decode_names(path, limit, lane=None):
     names, directions, metadata = {}, {}, {}
-    budget = NAMES_DECODE_BUDGET
-    try:
-        with open(path, 'rb') as handle:
-            CAPTURE_INDEX.refresh(handle)
-            for seq in islice(reversed(CAPTURE_INDEX.entries), limit):
-                _, _, key, eligible = CAPTURE_INDEX.entries[seq]
-                if key not in NAME_CACHE:
-                    if not budget or not eligible:
-                        continue
-                    record = CAPTURE_INDEX.read(handle, seq)
-                    if record is None:
-                        continue
-                    decode_record_cached(record)
-                    budget -= 1
-                name, direction, fields = NAME_CACHE[key]
-                if name:
-                    names[str(seq)] = name
-                if direction:
-                    directions[str(seq)] = direction
-                if fields:
-                    metadata[str(seq)] = fields
-    except FileNotFoundError:
-        CAPTURE_INDEX.__init__()
+    misses = []
+    with INDEX_LOCK:
+        try:
+            with open(path, 'rb') as handle:
+                CAPTURE_INDEX.refresh(handle)
+                rows = [(seq, CAPTURE_INDEX.entries[seq]) for seq in islice(reversed(CAPTURE_INDEX.entries), limit)]
+                for seq, (_, _, key, eligible) in rows:
+                    if eligible and key not in NAME_CACHE and len(misses) < NAMES_DECODE_BUDGET:
+                        record = CAPTURE_INDEX.read(handle, seq)
+                        if record is not None:
+                            misses.append((key, record))
+        except FileNotFoundError:
+            CAPTURE_INDEX.__init__()
+            rows = []
+        pending = CAPTURE_INDEX.pending
+    for key, record in misses:
+        if lane is None:
+            decode_record_cached(record)
+        else:
+            lane.enqueue_name(key, record)
+    with CACHE_LOCK:
+        for seq, (_, _, key, _) in rows:
+            name, direction, fields = NAME_CACHE.get(key, (None, None, None))
+            if name:
+                names[str(seq)] = name
+            if direction:
+                directions[str(seq)] = direction
+            if fields:
+                metadata[str(seq)] = fields
     return {'ok': True, 'names': names, 'directions': directions, 'metadata': metadata,
-            'records': min(limit, len(CAPTURE_INDEX.entries)), 'index_pending': CAPTURE_INDEX.pending,
-            'cache_entries': len(DETAIL_CACHE)}
+            'records': len(rows), 'index_pending': pending, 'cache_entries': len(DETAIL_CACHE)}
 
 
 def decoder_module(label, module_name):
@@ -597,18 +698,20 @@ def decoder_module(label, module_name):
         update_worker_state(state="loading", loading=label)
     try:
         module = importlib.import_module(module_name)
-        WORKER_STATE["loaded"].append(label)
     except Exception as exc:
         error = '%s: %s' % (type(exc).__name__, exc)
-        WORKER_STATE.setdefault('import_errors', {})[label] = error
-        if worker:
-            update_worker_state(state='error', loading=None, last_error=error)
+        with STATE_LOCK:
+            WORKER_STATE.setdefault('import_errors', {})[label] = error
+            if worker:
+                update_worker_state(state='error', loading=None, last_error=error)
         raise
-    WORKER_STATE.get('import_errors', {}).pop(label, None)
-    if worker:
+    with STATE_LOCK:
+        WORKER_STATE['loaded'].append(label)
         errors = WORKER_STATE.get('import_errors', {})
-        update_worker_state(state='error' if errors else 'ready', loading=None,
-                            last_error=next(iter(errors.values()), None))
+        errors.pop(label, None)
+        if worker:
+            update_worker_state(state='error' if errors else 'ready', loading=None,
+                                last_error=next(iter(errors.values()), None))
     return module
 
 
@@ -622,17 +725,34 @@ def parse_command(frame):
     return command
 
 
-def worker_response(command):
+def worker_response(command, lane):
     if command == 'PING':
-        return {'ok': True, 'worker': dict(WORKER_STATE)}
+        with STATE_LOCK:
+            state = dict(WORKER_STATE)
+            state['loaded'] = list(state['loaded'])
+            if 'import_errors' in state:
+                state['import_errors'] = dict(state['import_errors'])
+            return {'ok': True, 'worker': state}
     if command.startswith('NAMES'):
-        return decode_names(CAPTURE_PATH, int(command[6:]) if ' ' in command else 500)
+        return decode_names(CAPTURE_PATH, int(command[6:]) if ' ' in command else 500, lane)
     sequence = int(command)
-    record = load_record(CAPTURE_PATH, sequence)
+    record, pending = lookup_record(CAPTURE_PATH, sequence)
     if record is None:
-        return {'ok': False, 'error': 'index_pending' if CAPTURE_INDEX.pending else 'record_not_found',
+        return {'ok': False, 'error': 'index_pending' if pending else 'record_not_found',
                 'seq': sequence}
-    detail, cache_hit = decode_record_cached(record)
+    detail = cached_detail(detail_cache_key(record))
+    cache_hit = detail is not None
+    if not cache_hit:
+        if not lane.detail_slots.acquire(blocking=False):
+            return {'ok': False, 'error': 'worker_busy', 'seq': sequence}
+        try:
+            done, outcome = lane.submit(0, decode_record_cached, record)
+            done.wait()
+            if isinstance(outcome[0], Exception):
+                raise outcome[0]
+            detail, cache_hit = outcome[0]
+        finally:
+            lane.detail_slots.release()
     if detail.get("name"):
         record["name"] = detail["name"]
     if detail.get("direction"):
@@ -684,6 +804,61 @@ def client_main():
         return 1
 
 
+def serve_client(conn, lane, slots):
+    try:
+        with conn:
+            try:
+                frame = receive_frame(conn, MAX_COMMAND, 2)
+                response = worker_response(parse_command(frame), lane)
+            except Exception as exc:
+                response = {'ok': False, 'error': '%s: %s' % (type(exc).__name__, exc)}
+            with STATE_LOCK:
+                update_worker_state(requests=WORKER_STATE['requests'] + 1, last_request_ts=int(time.time()))
+            wire = json.dumps(response, ensure_ascii=False).encode('utf-8') + b'\n'
+            if len(wire) > MAX_RESPONSE:
+                wire = b'{"ok":false,"error":"response_too_large"}\n'
+            conn.settimeout(2)
+            conn.sendall(wire)
+    except OSError:
+        pass
+    finally:
+        slots.release()
+
+
+def serve_connections(server):
+    lane = DecodeLane()
+    slots = threading.BoundedSemaphore(IPC_CLIENTS)
+    clients = []
+    try:
+        prewarm = os.environ.get('U60_SIGNALING_PREWARM', '')
+        if prewarm in PREWARM_MODULES:
+            lane.submit(1, decoder_module, prewarm, PREWARM_MODULES[prewarm])
+        server.settimeout(1.0)
+        last_active = time.monotonic()
+        while time.monotonic() - last_active < WORKER_IDLE_SEC:
+            try:
+                conn, _ = server.accept()
+            except socket.timeout:
+                continue
+            last_active = time.monotonic()
+            if not slots.acquire(blocking=False):
+                with conn:
+                    try:
+                        conn.settimeout(0.05)
+                        conn.sendall(b'{"ok":false,"error":"worker_busy"}\n')
+                    except OSError:
+                        pass
+                continue
+            clients = [client for client in clients if client.is_alive()]
+            client = threading.Thread(target=serve_client, args=(conn, lane, slots))
+            clients.append(client)
+            client.start()
+    finally:
+        for client in clients:
+            client.join()
+        lane.close()
+
+
 def worker_main():
     import fcntl
     os.umask(0o077)
@@ -717,32 +892,7 @@ def worker_main():
         os.chmod(WORKER_SOCKET, 0o600)
         server.listen(8)
         update_worker_state(state="ready", loading=None)
-        server.settimeout(1.0)
-        last_active = time.monotonic()
-        while time.monotonic() - last_active < WORKER_IDLE_SEC:
-            try:
-                conn, _ = server.accept()
-            except socket.timeout:
-                continue
-            last_active = time.monotonic()
-            try:
-                try:
-                    frame = receive_frame(conn, MAX_COMMAND, 2)
-                    response = worker_response(parse_command(frame))
-                except Exception as exc:
-                    response = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
-                WORKER_STATE["requests"] += 1
-                WORKER_STATE["last_request_ts"] = int(time.time())
-                update_worker_state()
-                wire = json.dumps(response, ensure_ascii=False).encode('utf-8') + b'\n'
-                if len(wire) > MAX_RESPONSE:
-                    wire = b'{"ok":false,"error":"response_too_large"}\n'
-                conn.settimeout(2)
-                conn.sendall(wire)
-            except (BrokenPipeError, ConnectionError, socket.timeout):
-                pass
-            finally:
-                conn.close()
+        serve_connections(server)
         update_worker_state(state="idle_timeout")
         return 0
     except Exception as exc:

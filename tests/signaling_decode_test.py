@@ -1,5 +1,4 @@
 """Regression tests for NAS & RRC labels and security-header decoding."""
-import io
 import json
 import os
 import runpy
@@ -7,6 +6,8 @@ import socket
 from unittest.mock import patch
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import unittest
 from pathlib import Path
 
@@ -178,7 +179,7 @@ class SignalingDecodeTest(unittest.TestCase):
                 parse(frame)
         for frame, valid in [(b'PING\n', True), (b'PING', False), (b'A' * 33, False),
                              (b'PING\n1\n', False)]:
-            with socket.socketpair() [0] if False else self.subTest(frame=frame):
+            with self.subTest(frame=frame):
                 sender, receiver = socket.socketpair()
                 with sender, receiver:
                     sender.sendall(frame)
@@ -188,6 +189,90 @@ class SignalingDecodeTest(unittest.TestCase):
                     else:
                         with self.assertRaises(ValueError):
                             DECODER['receive_frame'](receiver, 32, 1)
+
+    def test_concurrent_late_sequence_and_same_inode_regrowth(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'capture.jsonl'
+            rows = [dict(capture_id='first', seq=i) for i in range(1, 800)]
+            path.write_bytes(b''.join(json.dumps(row).encode() + b'\n' for row in rows))
+            load = DECODER['load_record']
+            with patch.dict(load.__globals__, CAPTURE_INDEX=DECODER['CaptureIndex'](), INDEX_BATCH=1024):
+                with patch.dict(load.__globals__, detail_cache_key=lambda row: visited.append(row['seq'])):
+                    visited = []
+                    with ThreadPoolExecutor(3) as pool:
+                        hits = list(pool.map(lambda i: load(path, i)['seq'], [799, 710, 500]))
+                    self.assertEqual(hits, [799, 710, 500])
+                    self.assertEqual(visited, list(range(1, 800)))
+                with path.open('wb') as out:
+                    out.write(json.dumps(dict(seq=800, capture_id='second', pad='x' * 40000)).encode() + b'\n')
+                self.assertIsNone(load(path, 710))
+                self.assertEqual(load(path, 800)['capture_id'], 'second')
+
+    def test_concurrent_socket_requests(self):
+        # Use an isolated Unix socket on POSIX. Windows builds without AF_UNIX
+        # exercise the identical accept, framing, scheduling and response paths.
+        family = getattr(socket, 'AF_UNIX', socket.AF_INET)
+        serve = DECODER['serve_connections']
+        cold, release, detail_queued = threading.Event(), threading.Event(), threading.Event()
+        order, owners = [], set()
+
+        def fake_decode(row):
+            owners.add(threading.get_ident())
+            order.append(row['seq'])
+            if row['seq'] == 2:
+                cold.set()
+                if not release.wait(5):
+                    raise RuntimeError('cold detail timed out')
+            return {'name': 'message-%d' % row['seq']}
+
+        submit = DECODER['DecodeLane'].submit
+
+        def observe_submit(lane, priority, function, *args):
+            job = submit(lane, priority, function, *args)
+            if priority == 0 and args[0]['seq'] == 3:
+                detail_queued.set()
+            return job
+
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(family, socket.SOCK_STREAM) as listener:
+            path = Path(tmp) / 'capture'
+            path.write_bytes(b''.join(json.dumps(dict(seq=i, layer='RRC', channel='DL_DCCH',
+                                                      payload_hex='%02x' % i)).encode() + b'\n'
+                                      for i in range(1, 7)))
+            listener.bind(str(Path(tmp) / 'ipc') if family != socket.AF_INET else ('127.0.0.1', 0))
+            addr = listener.getsockname()
+            listener.listen(8)
+
+            def request(command):
+                with socket.socket(family, socket.SOCK_STREAM) as sock:
+                    sock.settimeout(3)
+                    sock.connect(addr)
+                    sock.sendall(command.encode() + b'\n')
+                    sock.shutdown(socket.SHUT_WR)
+                    return json.loads(DECODER['receive_frame'](sock, 65536, 3))
+
+            with patch.dict(serve.__globals__, CAPTURE_PATH=str(path), WORKER_STATUS=str(Path(tmp) / 'status'),
+                            WORKER_IDLE_SEC=1, CAPTURE_INDEX=DECODER['CaptureIndex'](), decode_rrc=fake_decode,
+                            DETAIL_CACHE={}, DETAIL_CACHE_BYTES=0, NAME_CACHE={}, DETAIL_SLOTS=2), \
+                    patch.dict(os.environ, U60_SIGNALING_PREWARM=''), \
+                    patch.object(DECODER['DecodeLane'], 'submit', observe_submit), ThreadPoolExecutor(3) as pool:
+                server = pool.submit(serve, listener)
+                try:
+                    self.assertTrue(request('1')['ok'])
+                    detail = pool.submit(request, '2')
+                    self.assertTrue(cold.wait(2))
+                    self.assertTrue(request('PING')['ok'])
+                    self.assertTrue(request('1')['worker']['cache_hit'])
+                    self.assertEqual(request('NAMES 6')['names'], {'1': 'message-1'})
+                    second = pool.submit(request, '3')
+                    self.assertTrue(detail_queued.wait(2))
+                    self.assertEqual(request('4')['error'], 'worker_busy')
+                finally:
+                    release.set()
+                self.assertEqual(detail.result(3)['detail']['name'], 'message-2')
+                self.assertEqual(second.result(3)['detail']['name'], 'message-3')
+                server.result(5)
+            self.assertEqual(order[:3], [1, 2, 3])
+            self.assertEqual(len(owners), 1)
 
     def test_import_error_status(self):
         state = {'pid': 12, 'loaded': []}

@@ -3465,6 +3465,14 @@ typedef struct {
 } SigDedupEntry;
 
 typedef struct {
+    bool valid, has_cause;
+    uint8_t psi, pti, cause;
+    uint8_t five_qi[256];
+    size_t qi_count;
+    char dnn[101];
+} SigSession;
+
+typedef struct {
     const char *rat;
     const char *layer;
     const char *direction;
@@ -3478,6 +3486,7 @@ typedef struct {
     uint32_t pdu_id;
     int segment_id;
     bool emit;
+    SigSession session;
 } SigParsed;
 
 static uint16_t sig_le16(const uint8_t *p) {
@@ -3752,6 +3761,197 @@ static const char *sig_5gsm_direction(uint8_t mt) {
     }
 }
 
+/* TS 24.501 §8.3: allowed optional IEIs for each message, including the
+ * high nibble of Type 1 TV IEs. An unknown IE has no trusted width here. */
+static const char *sig_optional_ies(uint8_t mt) {
+    switch (mt) {
+    case 0xc1: return "\x90\xa0\x28\x55\xb0\x39\x7b\x66\x6e\x6f\x74\x1f\x29\x72\x70\x34\x35";
+    case 0xc2: return "\x59\x29\x56\x22\x80\x75\x78\x79\x7b\x25\x17\x18\x77\xc0\x66\x1f\x72\x71";
+    case 0xc3: return "\x37\xf0\x78\x61\x7b\x1d\x72";
+    case 0xc5: case 0xc6: case 0xcd: case 0xd2: return "\x7b";
+    case 0xc7: return "\x78\x7b";
+    case 0xc9: return "\x28\x59\x55\xb0\x13\x7a\x79\x75\x7b\x74\x66\x1f\x70\x72";
+    case 0xca: return "\x37\x61\x7b\x1d";
+    case 0xcb: return "\x59\x2a\x56\x80\x7a\x75\x79\x7b\x77\x66\x74\x1e\x1f\x71\x72";
+    case 0xcc: return "\x7b\x74";
+    case 0xd1: case 0xd4: return "\x59\x7b";
+    case 0xd3: return "\x37\x78\x61\x7b\xd0\x72";
+    case 0xd6: return "";
+    default: return NULL;
+    }
+}
+
+static size_t sig_be16(const uint8_t *b) { return (size_t)b[0] << 8 | b[1]; }
+
+static bool sig_dnn(const uint8_t *b, size_t n, char out[101]) {
+    if (!n || n > 100) return false;
+    size_t used = 0;
+    while (n) {
+        size_t len = *b++; n--;
+        if (!len || len > 63 || len > n || b[0] == '-' || b[len-1] == '-') return false;
+        if (used) out[used++] = '.';
+        for (size_t i = 0; i < len; i++) {
+            uint8_t ch = b[i];
+            if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                  (ch >= '0' && ch <= '9') || ch == '-')) return false;
+            out[used++] = (char)ch;
+        }
+        b += len; n -= len;
+    }
+    out[used] = 0;
+    return true;
+}
+
+static bool sig_flow_desc(const uint8_t *b, size_t n, SigSession *s) {
+    if (!n) return false;
+    while (n) {
+        if (n < 3 || !b[0] || (b[0] & 0xc0) || (b[1] & 31) || (b[2] & 0x80)) return false;
+        unsigned op = b[1] >> 5, count = b[2] & 63;
+        bool has_list = (b[2] & 0x40) != 0;
+        if (op < 1 || op > 3 || (op == 1 && (!has_list || !count)) ||
+            (op == 2 && (has_list || count))) return false;
+        b += 3; n -= 3;
+        for (unsigned i = 0; i < count; i++) {
+            if (n < 2) return false;
+            unsigned id = b[0], len = b[1];
+            static const unsigned widths[] = {0,1,3,3,3,3,2,1};
+            if (len > n - 2 || (id && id < sizeof(widths)/sizeof(*widths) && len != widths[id])) return false;
+            if (id == 1 && !memchr(s->five_qi, b[2], s->qi_count))
+                s->five_qi[s->qi_count++] = b[2];
+            b += 2 + len; n -= 2 + len;
+        }
+    }
+    return true;
+}
+
+/* Walk complete IEs only. 0x59 is the old PSI in UL transport and a cause
+ * in the applicable SM messages. Opaque container contents stay opaque. */
+static bool sig_ies(const uint8_t *b, size_t n, const char *allowed, bool transport, SigSession *s) {
+    bool seen[256] = {false};
+    while (n) {
+        unsigned tag = *b++; n--;
+        if (tag >= 0x80) tag &= 0xf0;
+        if (!tag || !strchr(allowed, tag) || seen[tag]) return false;
+        seen[tag] = true;
+        if (tag >= 0x80) continue;
+        size_t len;
+        if (tag == 0x59 || tag == 0x56 || tag == 0x12 || tag == 0x58) len = 1;
+        else if (tag == 0x55 || tag == 0x13) len = 2;
+        else if (tag >= 0x70) {
+            if (n < 2) return false;
+            len = sig_be16(b); b += 2; n -= 2;
+        } else {
+            if (!n) return false;
+            len = *b++; n--;
+        }
+        if (len > n) return false;
+        if (tag == 0x59 && !transport) { s->has_cause = true; s->cause = b[0]; }
+        if (tag == 0x79 && !sig_flow_desc(b, len, s)) return false;
+        if (tag == 0x25 && !sig_dnn(b, len, s->dnn)) return false;
+        b += len; n -= len;
+    }
+    return true;
+}
+
+static void sig_write_session(FILE *fp, const SigSession *s) {
+    if (!s->valid) return;
+    fprintf(fp, ",\"psi\":%u,\"pti\":%u", s->psi, s->pti);
+    if (s->has_cause) {
+        /* TS 24.501 §9.11.4.2, matching the bundled FGSMCause dictionary. */
+        static const char *const labels[] = {
+            [8] = "Operator determined barring", [23] = "UE security capabilities mismatch",
+            [24] = "Security mode rejected, unspecified", [26] = "Insufficient resources",
+            [27] = "Missing or unknown DNN", [28] = "Unknown PDU session type",
+            [29] = "User authentication or authorization failed", [31] = "Request rejected, unspecified",
+            [32] = "Service option not supported", [33] = "Requested service option not subscribed",
+            [35] = "PTI already in use", [36] = "Regular deactivation", [38] = "Network failure",
+            [39] = "Reactivation requested", [41] = "Semantic error in the TFT operation",
+            [42] = "Syntactical error in the TFT operation", [43] = "Invalid PDU session identity",
+            [44] = "Semantic errors in packet filter(s)", [45] = "Syntactical error in packet filter(s)",
+            [46] = "Out of LADN service area", [47] = "PTI mismatch",
+            [50] = "PDU session type IPv4 only allowed", [51] = "PDU session type IPv6 only allowed",
+            [54] = "PDU session does not exist", [57] = "PDU session type IPv4v6 only allowed",
+            [58] = "PDU session type Unstructured only allowed", [59] = "Unsupported 5QI value",
+            [60] = "PDU session type Ethernet only allowed", [67] = "Insufficient resources for specific slice and DNN",
+            [68] = "Not supported SSC mode", [69] = "Insufficient resources for specific slice",
+            [70] = "Missing or unknown DNN in a slice", [81] = "Invalid PTI value",
+            [82] = "Maximum data rate per UE for user-plane integrity protection is too low",
+            [83] = "Semantic error in the QoS operation", [84] = "Syntactical error in the QoS operation",
+            [85] = "Invalid mapped EPS bearer identity", [95] = "Semantically incorrect message",
+            [96] = "Invalid mandatory information", [97] = "Message type non-existent or not implemented",
+            [98] = "Message type not compatible with the protocol state",
+            [99] = "Information element non-existent or not implemented", [100] = "Conditional IE error",
+            [101] = "Message not compatible with the protocol state", [111] = "Protocol error, unspecified"
+        };
+        fprintf(fp, ",\"cause_code\":%u", s->cause);
+        if (s->cause < sizeof(labels)/sizeof(*labels) && labels[s->cause]) {
+            fputs(",\"cause_text\":", fp);
+            sig_json_escape_str(fp, labels[s->cause]);
+        }
+    }
+    if (s->qi_count) {
+        fputs(",\"five_qi\":[", fp);
+        for (size_t i = 0; i < s->qi_count; i++) fprintf(fp, "%s%u", i ? "," : "", s->five_qi[i]);
+        fputc(']', fp);
+    }
+    if (s->dnn[0]) { fputs(",\"dnn\":", fp); sig_json_escape_str(fp, s->dnn); }
+}
+
+static bool sig_sm_body(const uint8_t *b, size_t n, SigSession *s) {
+    if (n < 4 || b[0] != 0x2e) return false;
+    uint8_t mt = b[3];
+    const char *allowed = sig_optional_ies(mt);
+    if (!allowed) return false;
+    s->psi = b[1]; s->pti = b[2]; b += 4; n -= 4;
+    switch (mt) {
+    case 0xc1: /* Integrity protection maximum data rate */
+        if (n < 2) return false;
+        b += 2; n -= 2; break;
+    case 0xc2: { /* SSC mode/session type, QoS rules (LV-E), Session-AMBR (LV) */
+        if (n < 3) return false;
+        size_t rules = sig_be16(b + 1);
+        b += 3; n -= 3;
+        if (rules < 4 || rules > n) return false;
+        n -= rules;
+        while (rules) {
+            if (rules < 4) return false;
+            size_t body = sig_be16(b + 1);
+            if (!body || body > rules - 3) return false;
+            b += 3 + body; rules -= 3 + body;
+        }
+        if (n < 7 || b[0] != 6) return false;
+        b += 7; n -= 7; break;
+    }
+    case 0xc5: case 0xc6: { /* EAP message (LV-E) */
+        if (n < 2) return false;
+        size_t len = sig_be16(b);
+        if (len < 4 || len > n - 2) return false;
+        b += 2 + len; n -= 2 + len; break;
+    }
+    case 0xc3: case 0xca: case 0xcd: case 0xd2: case 0xd3: case 0xd6:
+        if (!n) return false;
+        s->cause = *b++; s->has_cause = true; n--; break;
+    }
+    return sig_ies(b, n, allowed, false, s);
+}
+
+static void sig_session(const uint8_t *b, size_t n, SigSession *out) {
+    SigSession s = {0};
+    if (n >= 2 && b[0] == 0x7e && (b[1] == 1 || b[1] == 3)) {
+        if (n < 7) return;
+        b += 7; n -= 7; /* Integrity-only header, MAC and sequence number */
+    }
+    if (n && b[0] == 0x7e) {
+        if (n < 6 || b[1] != 0 || (b[2] != 0x67 && b[2] != 0x68) || b[3] != 1) return;
+        const char *allowed = b[2] == 0x67 ? "\x12\x59\x80\x22\x25\x24\xa0\xf0" : "\x12\x24\x58\x37\x3a";
+        size_t len = sig_be16(b + 4);
+        b += 6; n -= 6;
+        if (len > n || !sig_sm_body(b, len, &s) || !sig_ies(b + len, n - len, allowed, true, &s)) return;
+    } else if (!sig_sm_body(b, n, &s)) return;
+    s.valid = true;
+    *out = s;
+}
+
 static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_len, SigParsed *p) {
     p->rat = src->rat;
     p->layer = "NAS";
@@ -3769,6 +3969,7 @@ static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_l
     p->version = strcmp(src->rat, "NR") == 0 ? get_le32(b) : b[0];
     p->payload = b + off;
     p->payload_len = blen - off;
+    if (strcmp(src->rat, "NR") == 0) sig_session(p->payload, p->payload_len, &p->session);
     if (strcmp(src->layer, "5GSM") == 0) {
         if (p->payload_len < 4 || p->payload[0] != 0x2e) return;
         uint8_t mt = p->payload[3];
@@ -4216,6 +4417,7 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
                     src->log_id, src->log_type, p.rat, p.layer, p.direction, p.channel, p.name,
                     p.version, p.pci, p.arfcn, p.pdu_id, p.segment_id, (unsigned)rlen, (unsigned)p.payload_len);
             sig_hex_json(record, p.payload, p.payload_len);
+            sig_write_session(record, &p.session);
             fprintf(record, ",\"raw_hex\":");
             sig_hex_json(record, raw, rlen);
             fprintf(record, "}\n");

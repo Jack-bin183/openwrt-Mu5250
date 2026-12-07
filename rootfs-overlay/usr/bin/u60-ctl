@@ -1023,6 +1023,8 @@ if (cmd == 'signaling') {
 				push(items, {
 					seq: int(r.seq, 10), ts_ms: r.ts_ms, qxdm_ts: r.qxdm_ts,
 					capture_id: r.capture_id, recv_mono_ms: r.recv_mono_ms,
+					psi: r.psi, pti: r.pti, cause_code: r.cause_code, cause_text: r.cause_text,
+					dnn: r.dnn, five_qi: r.five_qi,
 					log_id: r.log_id, rat: r.rat, layer: r.layer,
 					direction: r.direction, channel: r.channel, name: r.name,
 					pci: r.pci, arfcn: r.arfcn, pdu_id: r.pdu_id,
@@ -1080,10 +1082,14 @@ if (cmd == 'signaling') {
 			exit(0);
 		}
 		let decoded = sig_worker_call('' + sequence);
-		if (!decoded.ok && decoded.error == null) {
+		if (!decoded.ok && !sig_worker_state().alive) {
 			sig_worker_start();
 			sleep(250);
 			decoded = sig_worker_call('' + sequence);
+		}
+		if (!decoded.ok && sig_worker_state().alive) {
+			print(sprintf('%J\n', { ok: false, error: decoded.error || 'worker_timeout', seq: sequence }));
+			exit(1);
 		}
 		if (!decoded.ok || type(decoded.record) != 'object' || type(decoded.detail) != 'object') {
 			let decode_cmd = `PYTHONPATH=${sq(SIG_RUNTIME)} PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore ${sq(SIG_PYTHON)} ${sq(SIG_DECODER)} ${sq(SIG_JSONL)} ${sequence}`;
