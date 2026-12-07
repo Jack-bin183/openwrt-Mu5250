@@ -47,6 +47,8 @@ optimize_modem_once() {
 	if [ -x /usr/sbin/u60-nas-ctl ]; then
 		nas_pref="$(qmicli --device=qrtr://3 --nas-get-system-selection-preference 2>/dev/null || :)"
 		if [ ! -f /data/openwrt-custom/state/nas-5g4g-migrated ] && \
+		   [ ! -f /data/openwrt-custom/state/nas-mode-user-set ] && \
+		   printf '%s\n' "$nas_pref" | grep -q "Network selection preference: 'automatic'" && \
 		   printf '%s\n' "$nas_pref" | grep -q "Mode preference: 'umts, lte, 5gnr'"; then
 			log "Optimizing NAS default RAT mode -> 5G+4G (disabling legacy 3G fallback) & 5G-first acquisition"
 			if /usr/sbin/u60-nas-ctl set-mode 5g_4g >/dev/null 2>&1; then

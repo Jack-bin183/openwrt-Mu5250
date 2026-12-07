@@ -16,6 +16,7 @@ const DISM_FILE     = '/data/openwrt-custom/state/dismissed_notifs.dat';
 const APN_CFG       = '/data/openwrt-custom/state/apn-cfg.json';
 const PLMN_JOB      = '/tmp/u60-plmn-select.json';
 const PLMN_SCAN_LOCK = '/tmp/u60-plmn-scanning';
+const RAT_USER_SET   = '/data/openwrt-custom/state/nas-mode-user-set';
 const QMI_DIAG      = '/proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /usr/libexec/u60-qmi-diag';
 const SIG_JSONL         = '/tmp/u60-signaling.jsonl';
 const SIG_STATUS        = '/tmp/u60-signaling-status.json';
@@ -268,7 +269,8 @@ function plmnScanStatus(scan) {
 			item.current = false;
 		serving = null;
 	}
-	return { ...scan, slot: scan.slot || slot, items, serving, selection, confirming: !!confirming };
+	return { ...scan, slot: scan.slot || slot, items, serving, selection,
+	         selection_mode: modem.net_sel_mode || st.net_sel_mode || '', confirming: !!confirming };
 }
 
 function plmnAT(command) {
@@ -287,21 +289,104 @@ function setPlmnSelection(mode, plmn) {
 	return plmnAT(mode == 0 || mode == 2 ? `AT+COPS=${mode}` : `AT+COPS=${mode},2,"${plmn}"`);
 }
 
-function applyPlmnSelection(request, previous) {
-	let mode = request.mode == 'manual' ? 1 : 0;
-	setPlmnSelection(mode, request.plmn);
-	let now = readPlmnSelection();
-	if (sh('/usr/sbin/u60-sim current') != request.slot)
-		return { ok: false, error: 'sim_changed' };
-	if (now && now.mode == mode && (mode == 0 || now.plmn == request.plmn))
-		return { ok: true, mode: request.mode, plmn: now.plmn, registered: !!now.plmn };
+function simToken(slot) {
+	if ((slot != 'internal' && slot != 'external') || sh('/usr/sbin/u60-sim current') != slot)
+		return '';
+	let iccid = sh(`/usr/sbin/u60-nas-ctl uim-read-ef ${slot} iccid`);
+	return match(iccid, /^[0-9a-fA-F]{18,24}$/) && sh('/usr/sbin/u60-sim current') == slot ? iccid : '';
+}
 
-	/* Registration rejected or timed out: automatically restore previous PLMN setting */
+function readNasMode() {
+	return safe_json_obj(sh('/usr/sbin/u60-nas-ctl get-mode-mask'));
+}
+
+function matchesSelection(actual, mode, plmn) {
+	return actual && actual.mode == mode && (mode == 0 || mode == 2 || actual.plmn == plmn);
+}
+
+function changeMode(choice, selection) {
+	let args = selection?.mode == 1 ? ['manual', substr(selection.plmn, 0, 3), substr(selection.plmn, 3)] :
+		(selection?.mode == 0 ? ['auto'] : []);
+	return safe_json_obj(sh('/usr/sbin/u60-nas-ctl ' + join(' ', map([ ...choice, ...args ], sq))));
+}
+
+function restoreMode(mask, selection) {
+	let now = readNasMode();
+	return now.ok && (now.mode_mask == mask || changeMode([ 'set-mode-mask', '' + mask ], selection).ok);
+}
+
+function applyPlmnSelection(request, previous, nas, token) {
+	let mode = request.mode == 'manual' ? 1 : 0;
+	if (simToken(request.slot) != token)
+		return { ok: false, error: 'sim_changed' };
+	setPlmnSelection(mode, request.plmn);
+	if (simToken(request.slot) != token)
+		return { ok: false, error: 'sim_changed' };
+
+	let target = { mode, plmn: request.plmn };
+	if (matchesSelection(readPlmnSelection(), mode, target.plmn) &&
+	    restoreMode(nas.mode_mask, target) &&
+	    simToken(request.slot) == token) {
+		let now = readPlmnSelection();
+		if (matchesSelection(now, mode, target.plmn))
+			return { ok: true, mode: request.mode, plmn: now.plmn, registered: !!now.plmn };
+	}
+	if (simToken(request.slot) != token)
+		return { ok: false, error: 'sim_changed' };
+
+	/* A rejected or unverified selection must restore both settings for this SIM. */
 	setPlmnSelection(previous.mode, previous.plmn);
-	let restored = readPlmnSelection();
-	let rollback = restored && restored.mode == previous.mode &&
-	               (previous.mode == 0 || previous.mode == 2 || restored.plmn == previous.plmn);
+	let rollback = simToken(request.slot) == token && restoreMode(nas.mode_mask, previous) &&
+	               matchesSelection(readPlmnSelection(), previous.mode, previous.plmn);
 	return { ok: false, error: 'selection_failed', restored: !!rollback };
+}
+
+function applyRatMode(mode) {
+	if (plmnJob().selecting || fs.access(PLMN_SCAN_LOCK))
+		return { ok: false, error: 'busy' };
+	let nas = readNasMode();
+	if (!nas.ok || (nas.selection != 'manual' && nas.selection != 'auto'))
+		return { ok: false, error: 'readback_failed' };
+	let slot = sh('/usr/sbin/u60-sim current');
+	let token = nas.selection == 'manual' ? simToken(slot) : '';
+	let previous = nas.selection == 'manual' ? readPlmnSelection() : { mode: 0, plmn: '' };
+	if (nas.selection == 'manual' && (!token || !previous || previous.mode != 1 || !previous.plmn))
+		return { ok: false, error: 'readback_failed' };
+
+	if (token && simToken(slot) != token)
+		return { ok: false, error: 'sim_changed' };
+	let result = changeMode([ 'set-mode', mode ], token ? previous : null);
+	if (token && simToken(slot) != token)
+		return { ok: false, error: 'sim_changed' };
+	let expected = nas.selection;
+	let selected = result.ok && expected == 'manual' && result.selection == 'manual' ?
+		readPlmnSelection() : null;
+	/* When the SIM is re-registering, COPS can confirm manual mode without a PLMN yet. */
+	let pending = selected && selected.mode == 1 && !selected.plmn;
+	let preserved = result.selection == expected &&
+		(expected == 'auto' || pending || matchesSelection(selected, previous.mode, previous.plmn));
+	if (!result.ok || !preserved) {
+		if (token && simToken(slot) != token)
+			return { ok: false, error: 'sim_changed' };
+		let rollback = changeMode([ 'set-mode-mask', '' + nas.mode_mask ], previous);
+		return { ok: false, error: result.error || 'selection_changed',
+		         restored: !!(rollback.ok && rollback.selection == expected &&
+		                      (expected == 'auto' || matchesSelection(readPlmnSelection(), previous.mode, previous.plmn))) };
+	}
+	return pending ? { ...result, plmn_pending: true } : result;
+}
+
+function selectRatMode(mode) {
+	let at = fs.open('/tmp/u60-at.lock', 'a');
+	if (!at || !at.lock('xn')) {
+		if (at) at.close();
+		return { ok: false, error: 'busy' };
+	}
+	let result;
+	try { result = applyRatMode(mode); }
+	catch (e) { result = { ok: false, error: 'readback_failed' }; }
+	at.close();
+	return result;
 }
 
 function selectPlmn(request) {
@@ -319,11 +404,13 @@ function selectPlmn(request) {
 		return { ok: false, error: 'busy' };
 	}
 
-	let previous = readPlmnSelection();
+	let token = simToken(slot);
+	let previous = token ? readPlmnSelection() : null;
+	let nas = previous ? readNasMode() : {};
 	let result = { ok: false, error: 'readback_failed' };
-	if (previous && (previous.mode == 0 || previous.mode == 2 || previous.plmn)) {
+	if (nas.ok && previous && (previous.mode == 0 || previous.mode == 2 || previous.plmn)) {
 		system('/etc/init.d/u60-5g stop >/dev/null 2>&1');
-		try { result = applyPlmnSelection(request, previous); }
+		try { result = applyPlmnSelection(request, previous, nas, token); }
 		catch (e) { result = { ok: false, error: 'selection_failed' }; }
 		if (result.ok) {
 			fs.mkdir('/data/openwrt-custom/state');
@@ -384,7 +471,7 @@ function voice_ctl(req_obj) {
 	let payload = sprintf('%J', req_obj || { cmd: 'status' });
 	let raw = sh(`/usr/libexec/u60-voiced ctl ${sq(payload)}`);
 	let j = raw ? safe_json(raw, null) : null;
-	if (!j || (j.ok === false && index('' + j.error, '未运行') >= 0)) {
+	if ((!j && req_obj.cmd != 'dial') || (j && j.ok === false && index('' + j.error, '未运行') >= 0)) {
 		system('/etc/init.d/u60-voice start >/dev/null 2>&1');
 		sleep(600);
 		raw = sh(`/usr/libexec/u60-voiced ctl ${sq(payload)}`);
@@ -1198,15 +1285,19 @@ if (cmd == 'signaling') {
 	spawn_detached(`sleep 1; echo 1 > /tmp/.u60-force-slow`, '/tmp/u60-sim-switch.log');
 	print(sprintf('%J\n', { ok: true, slot }));
 } else if (cmd == 'set-mode') {
-	let m = replace(ARGV[1] || '5g_4g', /[^a-z0-9_]/g, '');
-	let ls = read_lock_state();
-	if (ls.nr_locked || ls.lte_locked) {
-		ls.orig_mode = m;
-		write_lock_state(ls);
+	let m = ARGV[1] || '5g_4g';
+	let result = match(m, /^(auto|5g_4g|5g_sa|4g_only|nr_only|5g_nsa|lte_only|lte)$/) ?
+		selectRatMode(m) : { ok: false, error: 'invalid_mode' };
+	if (result.ok) {
+		fs.writefile(RAT_USER_SET, '1\n');
+		let ls = read_lock_state();
+		if (ls.nr_locked || ls.lte_locked) {
+			ls.orig_mode = m;
+			write_lock_state(ls);
+		}
 	}
-	let out = sh(`/usr/sbin/u60-nas-ctl set-mode '${m}'`);
 	trigger_slow_refresh();
-	print((out || '{"ok":false}') + '\n');
+	print(sprintf('%J\n', result));
 } else if (cmd == 'plmn-scan-worker') {
 	const PLMN_SCAN_JSON = '/tmp/u60-plmn-scan.json';
 	fs.writefile(PLMN_SCAN_LOCK, '' + time() + '\n');
@@ -2723,6 +2814,9 @@ if (cmd == 'signaling') {
 	}));
 } else if (cmd == 'voice-status') {
 	print(sprintf('%J\n', voice_ctl({ cmd: 'status' })));
+} else if (cmd == 'voice-ims-switch' || cmd == 'voice-ims-enable' || cmd == 'voice-ims-restart') {
+	let action = cmd == 'voice-ims-restart' ? 'ims_restart' : (cmd == 'voice-ims-enable' ? 'ims_enable' : 'ims_switch');
+	print(sprintf('%J\n', voice_ctl({ cmd: action })));
 } else if (cmd == 'voice-dial') {
 	print(sprintf('%J\n', voice_ctl({ cmd: 'dial', number: '' + (ARGV[1] || '') })));
 } else if (cmd == 'voice-answer') {

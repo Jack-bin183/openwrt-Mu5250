@@ -1537,6 +1537,7 @@ return view.extend({
 
 	switchTab: function(tabId) {
 		this.activeTab = tabId;
+		if (tabId === 'settings') this.readImsSwitch(false);
 		var btns = document.querySelectorAll('#u60-voice-app [data-uv-tab]');
 		for (var i = 0; i < btns.length; i++) {
 			var match = btns[i].getAttribute('data-uv-tab') === tabId;
@@ -1548,6 +1549,26 @@ return view.extend({
 		}
 		var bodyEl = document.querySelector('#u60-voice-app .uv-body');
 		if (bodyEl) bodyEl.scrollTop = 0;
+	},
+
+	readImsSwitch: function(enable) {
+		var label = document.getElementById('u60-ims-switch-value');
+		var button = document.getElementById('u60-ims-switch-enable');
+		if (!label || !button || button.disabled) return;
+		button.disabled = true;
+		label.textContent = '讀取基頻中…';
+		var action = enable ? button.dataset.enabled === '1' ? 'voice-ims-restart' : 'voice-ims-enable' : 'voice-ims-switch';
+		return fs.exec('/usr/bin/u60-ctl', [ action ]).then(function(res) {
+			var state = JSON.parse(res.stdout);
+			if (res.code || !state.ok || typeof state.ims_switch !== 'boolean')
+				throw Error(state.error || '無法讀取基頻');
+			label.textContent = state.ims_switch ? '已開啟' : '已關閉';
+			button.dataset.enabled = state.ims_switch ? '1' : '0';
+			button.textContent = state.ims_switch ? '重新註冊 IMS' : '開啟 IMS 註冊';
+		}).catch(function(err) {
+			label.textContent = '無法確認';
+			ui.addNotification(null, E('p', err.message || '無法讀取基頻'), 'danger');
+		}).finally(function() { button.disabled = false; });
 	},
 
 	vmWavUrl: function(id, download) {
@@ -1879,6 +1900,10 @@ return view.extend({
 		var inCall = [ 'incoming', 'dialing', 'alerting', 'active', 'holding', 'ending' ].indexOf(cst) >= 0;
 		var vmAct = !!v.vm_active;
 
+		var regEl = document.getElementById('u60-ims-registration-state');
+		var labels = [ '未註冊', '註冊中', '已註冊', '受限註冊' ];
+		if (regEl) regEl.textContent = v.enabled === false ? '語音服務已關閉' :
+			(labels[v.ims_registration_status] || '尚無基頻回報');
 		var appEl = document.getElementById('u60-voice-app');
 		if (appEl) appEl.classList.toggle('uv-dark', detectDarkTheme());
 
@@ -1903,7 +1928,7 @@ return view.extend({
 			imsPill.style.color = !(v.enabled !== false) ? '#64748b' : (okIms ? '#059669' : '#d97706');
 			dom.content(imsPill, [
 				E('span', { 'class': 'uv-dot' }),
-				!(v.enabled !== false) ? '语音已关闭' : (okIms ? ((v.ims_tech === 'VoNR/VoLTE' ? '5G VoNR' : (v.ims_tech || '5G VoNR')) + ' 已就绪') : (v.ims_registered ? 'IMS 已注册' : '待机 / CS'))
+				!(v.enabled !== false) ? '语音已关闭' : (okIms ? ((v.ims_tech || 'IMS') + ' 已就绪') : (v.ims_registered ? 'IMS 已注册' : '待机 / CS'))
 			]);
 		}
 
@@ -1940,7 +1965,7 @@ return view.extend({
 		var lineParts = [];
 		if (v.own_number) lineParts.push(v.own_number);
 		if (v.call_rat) lineParts.push(v.call_rat);
-		else if (v.ims_voice_full) lineParts.push('5G VoNR');
+		else if (v.ims_voice_full) lineParts.push(v.ims_tech || 'IMS');
 		else if (v.ims_registered) lineParts.push('IMS 已注册');
 		if (slotSub) slotSub.textContent = lineParts.length ? lineParts.join(' · ') : '5G VoNR / VoLTE 语音通道';
 
@@ -1958,7 +1983,7 @@ return view.extend({
 				var callerStr = (callerName ? (callerName + ' ') : '') + (v.remote_number || '未知号码');
 				ringBannerTxt.textContent = vmAct
 					? ('语音信箱正在答录 ' + callerStr + ' 的留言，可随时中途接起转为真人通话')
-					: ('收到来自 ' + callerStr + ' 的 ' + (v.call_rat || '5G VoNR') + ' 来电');
+					: ('收到来自 ' + callerStr + ' 的 ' + (v.call_rat || '語音') + ' 来电');
 			}
 			if (ansBtn) ansBtn.textContent = vmAct ? '中途接起通话' : '接听来电';
 			if (divVmBtn) divVmBtn.style.display = (cst === 'incoming' && !vmAct) ? '' : 'none';
@@ -2125,7 +2150,7 @@ return view.extend({
 				E('div', { 'style': 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;' }, [
 					E('span', { 'id': 'u60-vc-ims-pill', 'class': 'uv-pill' }, [
 						E('span', { 'class': 'uv-dot' }),
-						v.ims_voice_full ? '5G VoNR 已就绪' : 'IMS 检测中'
+						v.ims_voice_full ? ((v.ims_tech || 'IMS') + ' 已就緒') : 'IMS 检测中'
 					]),
 					E('span', { 'id': 'u60-vc-sip-pill', 'class': 'uv-pill' }, [
 						E('span', { 'class': 'uv-dot' }),
@@ -2195,7 +2220,7 @@ return view.extend({
 									callLabel(v.call_state || 'idle', !!v.vm_active, gVoiceAudio.active)
 								]),
 								E('div', { 'id': 'u60-dial-slot-sub', 'style': 'font-size:12.5px;color:var(--uv-muted);margin-top:2px;' }, [
-									v.own_number ? (v.own_number + (v.ims_voice_full ? ' · 5G VoNR' : '')) : (v.ims_voice_full ? '5G VoNR 已就绪' : '5G VoNR / VoLTE 语音通道')
+									v.own_number ? (v.own_number + (v.ims_voice_full ? (' · ' + (v.ims_tech || 'IMS')) : '')) : (v.ims_voice_full ? ((v.ims_tech || 'IMS') + ' 已就緒') : '5G VoNR / VoLTE 语音通道')
 								])
 							])
 						]),
@@ -2654,6 +2679,14 @@ return view.extend({
 			]),
 
 			E('div', { 'style': 'display:flex;flex-direction:column;gap:18px;' }, [
+				E('div', { 'class': 'uv-card' }, [
+					E('div', { 'style': 'font-weight:700' }, [ 'IMS 註冊' ]),
+					E('p', {}, [ '基頻註冊開關　', E('strong', { id: 'u60-ims-switch-value' }, [ '讀取中…' ]) ]),
+					E('p', {}, [ '電信業者註冊狀態　', E('span', { id: 'u60-ims-registration-state' }, [ '尚無基頻回報' ]) ]),
+					E('button', { 'class': 'uv-btn', id: 'u60-ims-switch-enable', type: 'button',
+						click: function() { return self.readImsSwitch(true); }
+					}, [ '開啟 IMS 註冊' ])
+				]),
 				// Master Switch Card
 				E('div', { 'class': 'uv-card' }, [
 					E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:8px;' }, [
@@ -2676,6 +2709,27 @@ return view.extend({
 					]),
 					E('p', { 'style': 'margin:0;font-size:13px;color:var(--uv-muted);line-height:1.6;' }, [
 						'开启后自动激活骁龙 X75 原生 IMS 5G VoNR / 4G VoLTE 注册与 AudioReach DSP 音频桥接；若使用纯流量物联卡，关闭此开关即可恢复仅数据/短信模式。'
+					])
+				]),
+
+				E('div', { 'class': 'uv-card' }, [
+					E('label', {}, [
+						E('input', { type: 'checkbox', checked: v.prefer_data ? '' : null,
+							change: function(ev) {
+								var box = ev.target;
+								var cfg = { prefer_data: box.checked };
+								box.disabled = true;
+								fs.exec('/usr/bin/u60-ctl', [ 'voice-set', JSON.stringify(cfg) ]).then(function(res) {
+									var state = JSON.parse(res.stdout);
+									if (res.code || !state.ok || state.prefer_data !== cfg.prefer_data)
+										throw Error();
+									self.updateLiveUi(state);
+								}).catch(function() {
+									box.checked = !cfg.prefer_data;
+									ui.addNotification(null, E('p', '未能儲存語音設定'), 'danger');
+								}).finally(function() { box.disabled = false; });
+							}
+						}), ' 優先維持數據註冊（5G SA）'
 					])
 				]),
 

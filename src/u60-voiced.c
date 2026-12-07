@@ -400,6 +400,7 @@ static int16_t alaw_to_pcm16(uint8_t a) {
 /* -------------------- Daemon State & Synchronization -------------------- */
 typedef struct {
     bool enabled;
+    bool prefer_data;   /* Keep NAS data-centric while IMS voice is enabled. */
     bool sip_enabled;
     int  sip_port;
     int  rtp_port;
@@ -484,10 +485,11 @@ static char            g_vm_fin_path[144] = "";
 
 /* Live Modem & Call State (protected by g_lock) */
 static bool     g_hal_ready = false;
+static int      g_ims_registration_status = -1;
 static bool     g_ims_registered = false;
 static bool     g_ims_voice_full = false;
 static bool     g_ims_sms_full = false;
-static int      g_ims_reg_tech = 0;
+static int      g_ims_reg_tech = -1;
 static int      g_ims_voip_rat = -1;
 static char     g_own_number[40] = "";
 static char     g_last_error[96] = "";
@@ -780,6 +782,7 @@ static void save_config_locked(void) {
     fprintf(fp,
             "{\n"
             "  \"enabled\": %s,\n"
+            "  \"prefer_data\": %s,\n"
             "  \"sip_enabled\": %s,\n"
             "  \"sip_port\": %d,\n"
             "  \"rtp_port\": %d,\n"
@@ -795,6 +798,7 @@ static void save_config_locked(void) {
             "  \"vm_carrier_num\": \"%s\"\n"
             "}\n",
             g_cfg.enabled ? "true" : "false",
+            g_cfg.prefer_data ? "true" : "false",
             g_cfg.sip_enabled ? "true" : "false",
             g_cfg.sip_port,
             g_cfg.rtp_port,
@@ -813,6 +817,7 @@ static void save_config_locked(void) {
 
 static void load_config(void) {
     g_cfg.enabled = true;
+    g_cfg.prefer_data = false;
     g_cfg.sip_enabled = true;
     g_cfg.sip_port = 5060;
     g_cfg.rtp_port = 16384;
@@ -834,6 +839,7 @@ static void load_config(void) {
         buf[n] = '\0';
         fclose(fp);
         jget_bool(buf, "enabled", &g_cfg.enabled);
+        jget_bool(buf, "prefer_data", &g_cfg.prefer_data);
         jget_bool(buf, "sip_enabled", &g_cfg.sip_enabled);
         jget_int(buf, "sip_port", &g_cfg.sip_port);
         jget_int(buf, "rtp_port", &g_cfg.rtp_port);
@@ -1279,13 +1285,20 @@ static int count_ws_clients(void) {
     return c;
 }
 
+static const char *ims_voice_access(void) {
+    /* IMSA voice service access takes precedence over generic registration access. */
+    int access = g_ims_voip_rat >= 0 ? g_ims_voip_rat : g_ims_reg_tech;
+    if (access == 0 || access == 2) return "VoWiFi";
+    return access == 1 ? "IMS (WWAN)" : "IMS";
+}
+
 static void build_state_json_locked(char *buf, size_t cap, bool include_secret_and_hist) {
     time_t now = time(NULL);
     bool sip_reg = (g_sip_reg_exp > now && g_sip_reg_alen > 0);
     int dur = (g_qmi_state == QMI_CALL_STATE_CONVERSATION && g_call_ans_ts > 0 && now >= g_call_ans_ts)
               ? (int)(now - g_call_ans_ts) : 0;
     const char *ims_tech = !g_cfg.enabled ? "已关闭" :
-                           (g_ims_voice_full ? ((g_ims_voip_rat == 4 || g_ims_reg_tech == 4) ? "5G VoNR" : "VoNR/VoLTE") :
+                           (g_ims_voice_full ? ims_voice_access() :
                            (g_ims_registered ? "IMS仅短信" : "CS/未注册"));
 
     char e_own[80], e_rem[80], e_peer[128], e_user[80], e_pass[112], e_vmnum[80], e_err[192];
@@ -1305,7 +1318,9 @@ static void build_state_json_locked(char *buf, size_t cap, bool include_secret_a
         "{"
         "\"ok\":true,"
         "\"enabled\":%s,"
+        "\"prefer_data\":%s,"
         "\"hal_ready\":%s,"
+        "\"ims_registration_status\":%d,"
         "\"ims_registered\":%s,"
         "\"ims_voice_full\":%s,"
         "\"ims_sms_full\":%s,"
@@ -1340,7 +1355,9 @@ static void build_state_json_locked(char *buf, size_t cap, bool include_secret_a
         "\"https_ready\":%s,"
         "\"ws_clients\":%d",
         g_cfg.enabled ? "true" : "false",
+        g_cfg.prefer_data ? "true" : "false",
         g_hal_ready ? "true" : "false",
+        g_ims_registration_status,
         g_ims_registered ? "true" : "false",
         g_ims_voice_full ? "true" : "false",
         g_ims_sms_full ? "true" : "false",
@@ -1975,15 +1992,10 @@ static int qmi_send_async(int sock, uint32_t node, uint32_t port, uint16_t txn, 
 }
 
 static const char *qmi_mode_to_rat(uint8_t call_type, uint8_t mode) {
-    if (call_type == 0x02 /* CALL_TYPE_VOICE_IP_V02 */) {
-        if (mode == 0x08 || mode == 0x09 || g_ims_voip_rat == 4 || g_ims_reg_tech == 4) return "5G VoNR";
-        if (mode == 0x05 || g_ims_voip_rat == 3 || g_ims_reg_tech == 2) return "VoLTE";
-        return g_ims_voice_full ? "5G VoNR" : "VoLTE";
-    }
-    if (mode == 0x08 || mode == 0x09) return "5G VoNR";
-    if (mode == 0x05) return "VoLTE";
-    if (mode == 0x02 || mode == 0x03 || mode == 0x04) return "CS";
-    return g_ims_voice_full ? "5G VoNR" : "Voice";
+    if (mode == 0x04 && call_type == 0x02) return "VoLTE";
+    if (mode == 0x01 || mode == 0x02 || mode == 0x03) return "CS";
+    if (call_type == 0x02) return ims_voice_access();
+    return "Voice";
 }
 
 static const char *qmi_state_to_str(uint8_t st) {
@@ -2436,7 +2448,8 @@ static void qmi_imsa_on_readable(void) {
             if (p + 3 + l > tlv_len) break;
             if (t == status_tlv && l >= 4) {
                 uint32_t st = (uint32_t)v[0] | ((uint32_t)v[1] << 8);
-                bool reg = (st == 2 || st == 3);
+                if ((int)st != g_ims_registration_status) { g_ims_registration_status = st; changed = true; }
+                bool reg = (st == 2);
                 if (reg != g_ims_registered) { g_ims_registered = reg; changed = true; }
             } else if (t == tech_tlv && l >= 4) {
                 int nt = (int)v[0];
@@ -2484,23 +2497,89 @@ static void qmi_imsa_poll_status(void) {
     qmi_send_async(g_qmi_imsa_fd, g_qmi_imsa_node, g_qmi_imsa_port, g_qmi_imsa_txn++, 0x0021, NULL, 0);
 }
 
-static void qmi_imss_provision_voice(bool enable) {
-    uint32_t s_node = 0, s_port = 0;
-    int fd = qrtr_open_service(QMI_SVC_IMSS, &s_node, &s_port);
-    if (fd < 0) return;
-    uint8_t bind_req[7] = { 0x01, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
-    qmi_send_async(fd, s_node, s_port, 1, 0x0098 /* IMSS_BIND_SUBSCRIPTION */, bind_req, sizeof(bind_req));
-    usleep(40000);
-    if (enable) {
-        /* TLV 0x13 = ims_service_enable_config_mask (0x03 = VOLTE | SMS), TLV 0x16 = ut_enabled (1) */
-        uint8_t cfg1[11] = { 0x13, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
-        uint8_t cfg2[4]  = { 0x16, 0x01, 0x00, 0x01 };
-        qmi_send_async(fd, s_node, s_port, 2, 0x008F /* SET_IMS_SERVICE_ENABLE_CONFIG */, cfg1, sizeof(cfg1));
-        usleep(30000);
-        qmi_send_async(fd, s_node, s_port, 3, 0x008F, cfg2, sizeof(cfg2));
-        usleep(30000);
+/* IMSS GET and SET use different TLV IDs for the same field. Bind once and
+ * accept only replies from this endpoint for this transaction. */
+static int imss_field(const uint8_t *p, size_t left, uint8_t id, size_t width) {
+    while (left >= 3) {
+        size_t n = p[1] | (unsigned)p[2] << 8;
+        if (n > left - 3) break;
+        if (p[0] == id && n == width) {
+            if (n == 1) return p[3];
+            if (n == 4 && !p[4] && !p[5] && !p[6]) return p[3];
+            return -1;
+        }
+        p += 3 + n;
+        left -= 3 + n;
     }
+    return -1;
+}
+
+static int imss_request(int fd, uint32_t node, uint32_t port, uint16_t txn,
+                        uint16_t msg, const uint8_t *req, size_t len, uint8_t reply[1024]) {
+    if (qmi_send_async(fd, node, port, txn, msg, req, len) < 0) return -1;
+    uint64_t end = mono_ms() + 1500;
+    for (;;) {
+        uint64_t now = mono_ms();
+        struct pollfd pfd = { .fd = fd, .events = POLLIN };
+        if (now >= end || poll(&pfd, 1, (int)(end - now)) <= 0) return -1;
+        struct sockaddr_qrtr src;
+        socklen_t alen = sizeof(src);
+        ssize_t n = recvfrom(fd, reply, 1024, MSG_DONTWAIT, (struct sockaddr *)&src, &alen);
+        if (n < 7 || src.sq_node != node || src.sq_port != port || reply[0] != 2 ||
+            (reply[1] | reply[2] << 8) != txn || (reply[3] | reply[4] << 8) != msg) continue;
+        unsigned body = reply[5] | reply[6] << 8;
+        if (body != (size_t)n - 7 || imss_field(reply + 7, body, 2, 4) != 0) return -1;
+        return body;
+    }
+}
+
+enum imss_action {
+    IMSS_READ, IMSS_ENABLE_REGISTRATION, IMSS_RESTART_REGISTRATION, IMSS_PROVISION_VOICE
+};
+
+static int qmi_imss_registration(enum imss_action action) {
+    uint32_t node, port;
+    int fd = qrtr_open_service(QMI_SVC_IMSS, &node, &port);
+    if (fd < 0) return -1;
+    uint8_t reply[1024], bind[] = {1, 4, 0, 0, 0, 0, 0};
+    int len = -1;
+    if (imss_request(fd, node, port, 1, 0x98, bind, sizeof(bind), reply) >= 0)
+        len = imss_request(fd, node, port, 2, 0x90, NULL, 0, reply);
+    if (len < 0) {
+        fprintf(stderr, "[u60-voiced] IMSS settings unavailable\n");
+        close(fd);
+        return -1;
+    }
+    /* Change only settings that the modem reports as available and disabled. */
+    const struct { uint8_t get, set, width, from, to; bool manage; } fields[] = {
+        {0x19, 0x18, 1, 0, 1, action != IMSS_READ},  /* IMS registration */
+        {0x11, 0x10, 1, 0, 1, action == IMSS_PROVISION_VOICE},  /* VoLTE */
+    };
+    bool wrote = false;
+    uint8_t result[1024];
+    if (action == IMSS_RESTART_REGISTRATION && imss_field(reply + 7, len, 0x19, 1) == 1) {
+        uint8_t toggle[] = {0x18, 1, 0, 0};
+        imss_request(fd, node, port, 9, 0x8f, toggle, sizeof(toggle), result);
+        sleep(1);
+        /* Always restore the enabled setting, including after an ambiguous disable reply. */
+        toggle[3] = 1;
+        if (imss_request(fd, node, port, 10, 0x8f, toggle, sizeof(toggle), result) < 0)
+            imss_request(fd, node, port, 11, 0x8f, toggle, sizeof(toggle), result);
+        wrote = true;
+    }
+    for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
+        if (!fields[i].manage ||
+            imss_field(reply + 7, len, fields[i].get, fields[i].width) != fields[i].from) continue;
+        uint8_t req[] = {fields[i].set, fields[i].width, 0, fields[i].to, 0, 0, 0};
+        wrote = true;
+        if (imss_request(fd, node, port, 3 + i, 0x8f, req, 3 + fields[i].width, result) < 0)
+            fprintf(stderr, "[u60-voiced] IMSS setting 0x%02x was not confirmed\n", fields[i].set);
+    }
+    if (wrote)
+        len = imss_request(fd, node, port, 8, 0x90, NULL, 0, reply);
+    int enabled = len < 0 ? -1 : imss_field(reply + 7, len, 0x19, 1);
     close(fd);
+    return enabled == 0 || enabled == 1 ? enabled : -1;
 }
 
 static void qmi_open_all(void) {
@@ -2532,7 +2611,7 @@ static void qmi_open_all(void) {
         }
     }
     if (g_qmi_imsa_fd < 0) {
-        qmi_imss_provision_voice(true);
+        qmi_imss_registration(IMSS_PROVISION_VOICE);
         g_qmi_imsa_fd = qrtr_open_service(QMI_SVC_IMSA, &g_qmi_imsa_node, &g_qmi_imsa_port);
         if (g_qmi_imsa_fd >= 0) {
             uint8_t bind_tlv[7] = { 0x10, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00 };
@@ -2596,6 +2675,7 @@ static bool modem_dial_locked(const char *raw_num, char *err, size_t err_sz) {
      * Attempt 2 (fallback): TLV 0x01 (number) only (CALL_TYPE_VOICE_V02 automatic domain selection) */
     uint8_t dial_cid = 0;
     uint16_t qerr = 0;
+    int transport_error = 0;
     bool dial_ok = false;
 
     for (int pass = (g_ims_voice_full ? 0 : 1); pass < 2 && !dial_ok; pass++) {
@@ -2617,8 +2697,9 @@ static bool modem_dial_locked(const char *raw_num, char *err, size_t err_sz) {
 
         uint8_t rbuf[256];
         uint32_t rlen = 0;
-        int rc = qcci_voice_send_raw(QMI_VOICE_DIAL_CALL, req_tlv, tlen, rbuf, sizeof(rbuf), &rlen, 2500);
+        int rc = qcci_voice_send_raw(QMI_VOICE_DIAL_CALL, req_tlv, tlen, rbuf, sizeof(rbuf), &rlen, 10000);
         uint16_t p_res = 0, p_err = 0;
+        bool got_result = false;
         uint8_t p_cid = 0;
         size_t rp = 0;
         while (rc == 0 && rp + 3 <= rlen) {
@@ -2627,6 +2708,7 @@ static bool modem_dial_locked(const char *raw_num, char *err, size_t err_sz) {
             const uint8_t *rv = rbuf + rp + 3;
             if (rp + 3 + rl > rlen) break;
             if (rt == 0x02 && rl >= 4) {
+                got_result = true;
                 p_res = (uint16_t)rv[0] | ((uint16_t)rv[1] << 8);
                 p_err = (uint16_t)rv[2] | ((uint16_t)rv[3] << 8);
             } else if (rt == 0x10 && rl >= 1) {
@@ -2636,11 +2718,13 @@ static bool modem_dial_locked(const char *raw_num, char *err, size_t err_sz) {
         }
         fprintf(stderr, "[u60-voiced] QCCI Dial pass=%d rc=%d res=%u qerr=%u cid=%u rlen=%u\n",
                 pass, rc, p_res, p_err, p_cid, rlen);
-        if (rc == 0 && p_res == 0) {
+        if (rc == 0 && got_result && p_res == 0) {
             dial_ok = true;
             dial_cid = p_cid;
         } else {
-            qerr = (rc != 0) ? (uint16_t)(rc & 0xFFFF) : p_err;
+            transport_error = rc != 0 ? rc : (got_result ? 0 : -EBADMSG);
+            qerr = p_err;
+            if (transport_error || (qerr != 0x5a && qerr != 0x5e)) break;
         }
     }
 
@@ -2660,14 +2744,22 @@ static bool modem_dial_locked(const char *raw_num, char *err, size_t err_sz) {
             if (!has) break;
             parse_qmi_voice_calls_locked(item.msg_id, item.buf, item.len);
         }
-        g_call_id = 0;
-        g_qmi_state = 0;
-        snprintf(g_call_state, sizeof(g_call_state), "idle");
-        g_call_dir[0] = '\0';
-        g_remote_num[0] = '\0';
-        g_call_rat[0] = '\0';
-
-        snprintf(g_last_error, sizeof(g_last_error), "呼叫未接通 (基带错误码 0x%02x)", qerr);
+        if (!g_call_id && transport_error) qmi_voice_poll_all_calls_locked();
+        if (g_call_id && g_qmi_state && g_qmi_state != QMI_CALL_STATE_END &&
+            !strcmp(g_call_dir, "out") && (!g_remote_num[0] || !strcmp(g_remote_num, num))) {
+            g_last_error[0] = 0;
+            publish_state_locked(true);
+            return true;
+        }
+        if (transport_error == -3)
+            snprintf(g_last_error, sizeof(g_last_error), "撥號回覆逾時 (QCCI -3)，尚未確認接通");
+        else if (transport_error)
+            snprintf(g_last_error, sizeof(g_last_error), "QMI VOICE 傳輸或回覆異常 (%d)", transport_error);
+        else if (qerr == 0x5a)
+            snprintf(g_last_error, sizeof(g_last_error), "呼叫未接通：基頻狀態不支援撥號 (QMI 0x5a)，IMS 語音%s",
+                     g_ims_voice_full ? "可用" : "未就緒");
+        else
+            snprintf(g_last_error, sizeof(g_last_error), "呼叫未接通 (QMI VOICE 0x%02x)", qerr);
         snprintf(err, err_sz, "%s", g_last_error);
         publish_state_locked(true);
         return false;
@@ -2683,7 +2775,7 @@ static bool modem_dial_locked(const char *raw_num, char *err, size_t err_sz) {
     snprintf(g_call_dir, sizeof(g_call_dir), "out");
     snprintf(g_remote_num, sizeof(g_remote_num), "%s", num);
     snprintf(g_call_rat, sizeof(g_call_rat), "%s",
-             g_ims_voice_full ? ((g_ims_voip_rat == 4 || g_ims_reg_tech == 4) ? "5G VoNR" : "VoNR/VoLTE") : "CS");
+             g_ims_voice_full ? ims_voice_access() : "CS");
     g_call_ring_ts = time(NULL);
     g_call_ever_answered = false;
     g_call_local_ended = false;
@@ -4222,7 +4314,7 @@ static void apply_voice_master_state(bool enable) {
     if (enable) {
         int rc = system(VOICE_ENV_SH " start-hal >/dev/null 2>&1");
         (void)rc;
-        qmi_nas_set_usage_pref(true);
+        qmi_nas_set_usage_pref(!g_cfg.prefer_data);
         pthread_mutex_lock(&g_lock);
         g_hal_ready = (access("/tmp/mbb_agm_server_ready", F_OK) == 0);
         qmi_open_all();
@@ -4262,6 +4354,27 @@ static void handle_json_rpc_command(const char *req_json, char *resp_json, size_
         pthread_mutex_lock(&g_lock);
         build_state_json_locked(resp_json, resp_cap, true);
         pthread_mutex_unlock(&g_lock);
+        return;
+    }
+
+    if (!strcmp(cmd, "ims_switch") || !strcmp(cmd, "ims_enable") || !strcmp(cmd, "ims_restart")) {
+        bool restart = !strcmp(cmd, "ims_restart");
+        bool enable = strcmp(cmd, "ims_switch") != 0;
+        pthread_mutex_lock(&g_lock);
+        if (restart && g_qmi_state && g_qmi_state != QMI_CALL_STATE_END) {
+            pthread_mutex_unlock(&g_lock);
+            snprintf(resp_json, resp_cap, "{\"ok\":false,\"error\":\"通話進行中，請稍後再重新註冊\"}\n");
+            return;
+        }
+        enum imss_action action = restart ? IMSS_RESTART_REGISTRATION :
+                                  (enable ? IMSS_ENABLE_REGISTRATION : IMSS_READ);
+        int state = qmi_imss_registration(action);
+        if (enable && state == 1) qmi_imsa_poll_status();
+        pthread_mutex_unlock(&g_lock);
+        if (state < 0 || (enable && !state))
+            snprintf(resp_json, resp_cap, "{\"ok\":false,\"error\":\"無法確認基頻 IMS 註冊開關\"}\n");
+        else
+            snprintf(resp_json, resp_cap, "{\"ok\":true,\"ims_switch\":%s}\n", state ? "true" : "false");
         return;
     }
 
@@ -4402,12 +4515,14 @@ static void handle_json_rpc_command(const char *req_json, char *resp_json, size_
 
     if (strcmp(cmd, "set_config") == 0) {
         pthread_mutex_lock(&g_lock);
+        bool prev_data = g_cfg.prefer_data;
         bool prev_en = g_cfg.enabled;
         bool prev_sip = g_cfg.sip_enabled;
         int  prev_sport = g_cfg.sip_port;
         int  prev_rport = g_cfg.rtp_port;
 
         jget_bool(req_json, "enabled", &g_cfg.enabled);
+        jget_bool(req_json, "prefer_data", &g_cfg.prefer_data);
         jget_bool(req_json, "sip_enabled", &g_cfg.sip_enabled);
         jget_int(req_json, "sip_port", &g_cfg.sip_port);
         jget_int(req_json, "rtp_port", &g_cfg.rtp_port);
@@ -4442,6 +4557,8 @@ static void handle_json_rpc_command(const char *req_json, char *resp_json, size_
         save_config_locked();
 
         bool new_en = g_cfg.enabled;
+        if (new_en && prev_en && prev_data != g_cfg.prefer_data)
+            qmi_nas_set_usage_pref(!g_cfg.prefer_data);
         bool sip_rebind = (g_cfg.sip_enabled != prev_sip || g_cfg.sip_port != prev_sport || g_cfg.rtp_port != prev_rport);
         if (new_en == prev_en && new_en && sip_rebind) {
             sip_close_sockets_locked();

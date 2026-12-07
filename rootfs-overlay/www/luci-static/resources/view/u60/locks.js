@@ -187,7 +187,7 @@ return view.extend({
 				var job = found.selection || {}, slot = currentSlot();
 				var busy = !!(pending || found.scanning || job.selecting || found.confirming);
 				var serving = found.serving;
-				var reportKey = [ job.ts, serving && serving.plmn ].join('/');
+				var reportKey = [ job.ts, serving && serving.plmn, found.selection_mode ].join('/');
 				self.operatorServing = serving || null;
 				self.operatorChecking = !!(job.selecting || found.confirming);
 				var heroName = document.getElementById('u60-lk-serving-name');
@@ -242,10 +242,13 @@ return view.extend({
 						: '扫描完成，未发现可用的运营商网络。';
 				}
 
-				var modem = (self.lastState || {}).modem || {};
-				var manual = modem.net_sel_mode === 'manual' || (job.ok && job.mode === 'manual' && !job.selecting);
+				var selectionMode = found.selection_mode;
+				var modeLabel = selectionMode === 'manual' ? '手動選網' :
+				    (selectionMode === 'auto' ? '自動選網' : '等待基頻回報選網模式');
+				if (!busy && job.ok && job.mode === 'manual' && selectionMode === 'auto')
+					statusEl.textContent = '目前基頻已回到自動選網。';
 				var regTxt = serving ? [ serving.name, serving.plmn ].filter(Boolean).join(' · ') : '';
-				stateEl.textContent = (manual ? '手动锁网' : '自动选网') + ' · ' +
+				stateEl.textContent = modeLabel + ' · ' +
 					(regTxt ? ('当前驻留：' + regTxt) : (busy ? '正在确认驻网…' : '暂未驻留'));
 				syncControls(busy);
 			}).catch(function() {
@@ -730,9 +733,14 @@ return view.extend({
 				'data-mode': item[0],
 				'click': function() {
 					toastInfo('正在切换网络制式：' + item[1] + '...');
-					return fs.exec('/usr/bin/u60-ctl', [ 'set-mode', item[0] ]).then(function() {
+					return fs.exec('/usr/bin/u60-ctl', [ 'set-mode', item[0] ]).then(function(res) {
+						var reply = JSON.parse(res.stdout || '{}');
+						if (res.code !== 0 || !reply.ok)
+							throw new Error(reply.error || '數據機未接受制式設定');
 						toastInfo('网络制式已更新为 ' + item[1]);
 						window.setTimeout(function() { self.refreshAllFromState(false); }, 1200);
+					}).catch(function(err) {
+						ui.addNotification(null, E('p', '制式設定失敗：' + err.message), 'warning');
 					});
 				}
 			}, [
