@@ -208,6 +208,19 @@ class SignalingDecodeTest(unittest.TestCase):
                 self.assertIsNone(load(path, 710))
                 self.assertEqual(load(path, 800)['capture_id'], 'second')
 
+    def test_detail_cache_byte_limit(self):
+        decode = DECODER['decode_record_cached']
+        cache = {}
+        def fake(record):
+            return dict(name='test', text='x' * record['pdu_id'])
+        with patch.dict(decode.__globals__, DETAIL_CACHE=cache, NAME_CACHE={}, DETAIL_CACHE_BYTES=0,
+                        decode_rrc=fake, CACHE_BYTES_LIMIT=150):
+            for size in (50, 60, 200):
+                self.assertFalse(decode(dict(layer='RRC', pdu_id=size))[1])
+            self.assertEqual(len(cache), 1)
+            self.assertEqual(decode.__globals__['DETAIL_CACHE_BYTES'], sum(map(len, cache.values())))
+            self.assertTrue(decode(dict(layer='RRC', pdu_id=60))[1])
+
     def test_concurrent_socket_requests(self):
         # Use an isolated Unix socket on POSIX. Windows builds without AF_UNIX
         # exercise the identical accept, framing, scheduling and response paths.
