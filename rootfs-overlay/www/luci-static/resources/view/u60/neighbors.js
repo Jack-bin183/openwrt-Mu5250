@@ -3,6 +3,7 @@
 'require dom';
 'require fs';
 'require poll';
+'require rpc';
 'require ui';
 
 function parseJsonStdout(res) {
@@ -80,6 +81,26 @@ function toastInfo(msg, durMs) {
 	} catch (e) {
 		return null;
 	}
+}
+
+function sigModeLabel(mode) {
+	return ({
+		all: '全量 RRC + NAS',
+		nas: '仅明文 NAS（防覆写）',
+		rrc: '仅 RRC 空口',
+		nr: '仅 5G NR',
+		lte: '仅 4G LTE'
+	})[mode] || '全量 RRC + NAS';
+}
+
+function sigModeHint(mode) {
+	return ({
+		all: '最高频全量采集 4G/5G RRC 与 NAS；高速信令突发时 RRC 可能覆盖共享槽位中的同毫秒明文 NAS。',
+		nas: '仅抓取独立 NAS 钩子（B80A/B80B/B800/B0EC/B0ED/B0E2/B0E3）以防被 RRC 覆写；注意：仅随 rrcSetupComplete/ULInformationTransfer 携带且未单独触发 NAS 钩子的 NAS 需用全量模式抓取',
+		rrc: '仅抓取 4G/5G RRC 空口信令（B821/B0C0），减少非空口轮询占用。',
+		nr: '仅抓取 5G NR 制式信令（NR RRC + 5GMM/5GSM），屏蔽 4G LTE 噪声。',
+		lte: '仅抓取 4G LTE 制式信令（LTE RRC + EMM/ESM），屏蔽 5G NR 噪声。'
+	})[mode] || '最高频全量采集 4G/5G RRC 与 NAS。';
 }
 
 function hexDump(hex) {
@@ -400,17 +421,69 @@ return view.extend({
 	},
 
 	/* -------------------- Signaling Analysis Pane -------------------- */
+	syncSigPciOptions: function() {
+		var sel = document.getElementById('u60-sig-flt-pci');
+		if (!sel) return;
+		var cur = sel.value || 'all';
+		var seen = {};
+		var cells = [];
+		var hasNoPci = false;
+		(this.sigItems || []).forEach(function(r) {
+			var p = Number(r.pci || 0);
+			if (p > 0) {
+				var k = (r.rat || '') + ':' + p;
+				if (!seen[k]) {
+					seen[k] = true;
+					cells.push({ key: k, rat: r.rat || '', pci: p });
+				}
+			} else {
+				hasNoPci = true;
+			}
+		});
+		cells.sort(function(a, b) {
+			if (a.rat !== b.rat) return a.rat < b.rat ? -1 : 1;
+			return a.pci - b.pci;
+		});
+		var opts = [ [ 'all', '全部 PCI' ] ];
+		cells.forEach(function(c) {
+			opts.push([ c.key, c.rat + ' PCI ' + c.pci + '（含 ' + c.rat + ' NAS）' ]);
+		});
+		if (hasNoPci) opts.push([ 'NAS_ONLY', '仅核心网 NAS（无 PCI）' ]);
+		var sig = opts.map(function(o) { return o[0]; }).join('|');
+		if (sel.getAttribute('data-sig') === sig) return;
+		sel.setAttribute('data-sig', sig);
+		dom.content(sel, opts.map(function(o) {
+			return E('option', { 'value': o[0], 'selected': o[0] === cur ? 'selected' : null }, [ o[1] ]);
+		}));
+		if (opts.some(function(o) { return o[0] === cur; })) sel.value = cur;
+		else sel.value = 'all';
+	},
+
 	filteredSigItems: function() {
 		var rat = (document.getElementById('u60-sig-flt-rat') || {}).value || 'all';
 		var layer = (document.getElementById('u60-sig-flt-layer') || {}).value || 'all';
 		var dir = (document.getElementById('u60-sig-flt-dir') || {}).value || 'all';
+		var pciFlt = (document.getElementById('u60-sig-flt-pci') || {}).value || 'all';
 		var q = String((document.getElementById('u60-sig-flt-q') || {}).value || '').toLowerCase().trim();
 		return (this.sigItems || []).filter(function(r) {
 			if (rat !== 'all' && r.rat !== rat) return false;
-			if (layer !== 'all' && r.layer !== layer && !(layer === 'NAS' && (['5GMM', '5GSM', 'EMM', 'ESM'].includes(r.layer) || String(r.name || '').indexOf('NAS（已加密）') >= 0))) return false;
+			if (layer !== 'all' && r.layer !== layer && !(layer === 'NAS' && (['5GMM', '5GSM', 'EMM', 'ESM'].includes(r.layer) || r.nas_encrypted || r.nas_decrypted || String(r.name || '').indexOf(' / ') >= 0))) return false;
 			if (dir !== 'all' && r.direction !== dir) return false;
+			if (pciFlt === 'NAS_ONLY') {
+				if (Number(r.pci || 0) > 0) return false;
+			} else if (pciFlt !== 'all') {
+				var parts = pciFlt.split(':');
+				var fRat = parts[0], fPci = Number(parts[1] || 0);
+				if (r.rat !== fRat) return false;
+				var rPci = Number(r.pci || 0);
+				if (rPci > 0) {
+					if (rPci !== fPci) return false;
+				} else if (r.layer === 'RRC') {
+					return false;
+				}
+			}
 			if (q) {
-				var hay = [ r.name, r.inferred_name, r.diag_seq, r.rat, r.layer, r.channel, r.direction, r.log_id, r.pci, r.arfcn, r.pdu_id, r.qxdm_ts ].join(' ').toLowerCase();
+				var hay = [ '#' + r.seq, r.name, r.inferred_name, r.security_header_label, r.source, r.diag_seq, r.rat, r.layer, r.channel, r.direction, r.log_id, r.pci, r.arfcn, r.pdu_id, r.qxdm_ts ].join(' ').toLowerCase();
 				if (hay.indexOf(q) < 0) return false;
 			}
 			return true;
@@ -428,13 +501,16 @@ return view.extend({
 		var btnToggle = document.getElementById('u60-sig-toggle');
 		var selDur = document.getElementById('u60-sig-dur');
 		var selLim = document.getElementById('u60-sig-lim');
+		var selMode = document.getElementById('u60-sig-mode');
 		var btnClear = document.getElementById('u60-sig-clear');
 		var btnExp = document.getElementById('u60-sig-export');
+		var btnExpPcap = document.getElementById('u60-sig-export-pcap');
 
+		var activeMode = st.capture_mode || (selMode && selMode.value) || 'all';
 		if (dot) dot.className = 'u60-ns-dot' + (running ? ' live' : '');
-		if (title) title.textContent = running ? (st.capture_ready === false ? '正在初始化采集器…' : '实时空口信令抓取运行中') : reasonText(st.reason);
+		if (title) title.textContent = running ? (st.capture_ready === false ? '正在初始化采集器…' : ('实时空口信令抓取运行中（' + sigModeLabel(activeMode) + '）')) : reasonText(st.reason);
 		if (stats) {
-			stats.textContent = '已捕获 ' + Number(st.count || 0) + ' 条信令  ·  原始载荷 ' + fmtBytes(st.raw_bytes) +
+			stats.textContent = '模式 ' + sigModeLabel(activeMode) + '  ·  已捕获 ' + Number(st.count || 0) + ' 条信令  ·  原始载荷 ' + fmtBytes(st.raw_bytes) +
 				'  ·  错误 ' + Number(st.errors || 0) +
 				(st.diag_enabled ? ('  ·  DIAG 回调 ' + Number(st.diag_callbacks || 0) + ' / 有效帧 ' + Number(st.diag_valid_frames || 0) + ' / 记录 ' + Number(st.diag_observed || 0)) : '') +
 				(st.diag_enabled && st.diag_mask_acks != null ? ('  ·  掩码应答 ' + Number(st.diag_mask_acks) + ' / 拒绝 ' + Number(st.diag_mask_rejected || 0)) : '') +
@@ -449,8 +525,15 @@ return view.extend({
 		}
 		if (selDur) selDur.disabled = running || this.sigBusy;
 		if (selLim) selLim.disabled = running || this.sigBusy;
+		if (selMode) {
+			if (running && st.capture_mode) selMode.value = st.capture_mode;
+			selMode.disabled = running || this.sigBusy;
+		}
+		var modeHintEl = document.getElementById('u60-sig-mode-hint');
+		if (modeHintEl) modeHintEl.textContent = sigModeHint((selMode && selMode.value) || activeMode);
 		if (btnClear) btnClear.disabled = running || this.sigBusy || !Number(st.count || 0);
 		if (btnExp) btnExp.disabled = !Number(st.count || 0);
+		if (btnExpPcap) btnExpPcap.disabled = !Number(st.count || 0);
 		if (prog) {
 			var bar = prog.firstElementChild;
 			var secs = Number(st.duration_sec || 0);
@@ -482,6 +565,7 @@ return view.extend({
 			dec.textContent = dt;
 		}
 
+		this.syncSigPciOptions();
 		var tbl = document.getElementById('u60-sig-table');
 		if (!tbl) return;
 		var items = this.filteredSigItems();
@@ -490,7 +574,7 @@ return view.extend({
 			shownEl.textContent = '显示 ' + items.length + ' / 最近 ' + (this.sigItems || []).length + ' 条（总计 ' + Number(st.count || 0) + ' 条）';
 		}
 		var sig = items.map(function(r) {
-			return [ r.capture_id, r.seq, r.name, r.inferred_name, r.diag_seq, r.cause_code, r.direction, r.channel, r.length, r.pci, r.arfcn ].join(':');
+			return [ r.capture_id, r.seq, r.name, r.inferred_name, r.nas_decrypted, r.security_header_type, r.diag_seq, r.cause_code, r.direction, r.channel, r.length, r.pci, r.arfcn ].join(':');
 		}).join('|');
 		if (!forceRows && sig === this.lastSigTableSig) return;
 		this.lastSigTableSig = sig;
@@ -498,6 +582,7 @@ return view.extend({
 		var self = this;
 		var frag = document.createDocumentFragment();
 		frag.appendChild(E('tr', { 'class': 'tr table-titles' }, [
+			E('th', { 'class': 'th' }, [ '#' ]),
 			E('th', { 'class': 'th' }, [ '时间' ]),
 			E('th', { 'class': 'th' }, [ '制式' ]),
 			E('th', { 'class': 'th' }, [ '方向' ]),
@@ -510,7 +595,7 @@ return view.extend({
 
 		if (!items.length) {
 			frag.appendChild(E('tr', { 'class': 'tr' }, [
-				E('td', { 'class': 'td', 'colspan': '8', 'style': 'padding:28px 16px;text-align:center;opacity:0.72;' }, [
+				E('td', { 'class': 'td', 'colspan': '9', 'style': 'padding:28px 16px;text-align:center;opacity:0.72;' }, [
 					(this.sigItems || []).length
 						? '当前筛选条件下无匹配信令，请调整筛选器或搜索关键字。'
 						: '暂无信令记录。选择抓取时长后点击「开始抓取」，切换飞行模式、重拨或锁小区即可观察完整 RRC/NAS 建链交互。'
@@ -522,7 +607,11 @@ return view.extend({
 
 		items.forEach(function(r) {
 			var openFn = function() { self.showSigDetail(r.seq); };
-			var isEnc = String(r.name || '').indexOf('已加密') >= 0 || String(r.name || '').indexOf('Security protected') >= 0;
+			var isDecrypted = !!r.nas_decrypted;
+			var isEnc = !isDecrypted && (String(r.name || '').indexOf('已加密') >= 0 || String(r.name || '').indexOf('Security protected') >= 0);
+			var encPillText = (r.security_header_type === 4)
+				? 'SHT=4 新上下文加密'
+				: (r.security_header_type === 2 ? 'SHT=2 加密' : '加密安全头');
 			var dirBadge = r.direction === 'downlink'
 				? E('span', { 'class': 'u60-ns-pill blue' }, [ '↓ 下行' ])
 				: (r.direction === 'uplink'
@@ -532,6 +621,7 @@ return view.extend({
 				'class': 'tr clickable',
 				'click': openFn
 			}, [
+				E('td', { 'class': 'td u60-ns-mono', 'style': 'opacity:.75;white-space:nowrap;' }, [ '#' + present(r.seq) ]),
 				E('td', { 'class': 'td u60-ns-mono', 'title': 'QXDM: ' + present(r.qxdm_ts) }, [ fmtTime(r.ts_ms) ]),
 				E('td', { 'class': 'td' }, [
 					E('span', { 'class': 'u60-ns-pill ' + (r.rat === 'NR' ? 'purp' : 'blue') }, [ present(r.rat) ])
@@ -541,7 +631,9 @@ return view.extend({
 				E('td', { 'class': 'td', 'style': 'font-weight:700;' }, [
 					present(r.name),
 					r.cause_code != null ? E('small', {}, [ ' · #' + r.cause_code + ' ' + (r.cause_text || '未知原因') ]) : '',
-					r.diag_observed ? E('small', {}, [ ' · 仅 DIAG 日志头' ]) : (isEnc ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;' }, [ '加密安全头' ]) : ''),
+					r.diag_observed ? E('small', {}, [ ' · 仅 DIAG 日志头' ])
+						: (isDecrypted ? E('span', { 'class': 'u60-ns-pill ok', 'style': 'margin-left:6px;' }, [ '已解密' ])
+						: (isEnc ? E('span', { 'class': 'u60-ns-pill warn', 'style': 'margin-left:6px;', 'title': r.security_header_label || '' }, [ encPillText ]) : '')),
 					r.inferred_name ? E('div', {}, [ '时序提示 · ' + r.inferred_name ]) : ''
 				]),
 				E('td', { 'class': 'td u60-ns-mono' }, [
@@ -577,7 +669,12 @@ return view.extend({
 			tree.appendChild(E('li', { 'class': 'u60-ns-tree-empty' }, [ '暂无结构化解码树，请切换至十六进制或 JSON 页签查看原始字节。' ]));
 
 		var textRaw = detail.text || '';
-		var jsonRaw = JSON.stringify({ record: rec, decoded: detail.decoded, nas_encrypted: !!detail.nas_encrypted, value: detail.value, reason: detail.reason, inferred_name: detail.inferred_name, inference_seq: detail.inference_seq, inference_delay_ms: detail.inference_delay_ms }, null, 2);
+		var shtLabel = detail.security_header_label;
+		if (!shtLabel && Array.isArray(detail.embedded_nas)) {
+			var foundSht = detail.embedded_nas.find(function(x) { return x && x.security_header_label; });
+			if (foundSht) shtLabel = foundSht.security_header_label;
+		}
+		var jsonRaw = JSON.stringify({ record: rec, decoded: detail.decoded, nas_encrypted: !!detail.nas_encrypted, security_header_type: detail.security_header_type, security_header_label: shtLabel, embedded_nas: detail.embedded_nas, value: detail.value, reason: detail.reason, inferred_name: detail.inferred_name, inference_seq: detail.inference_seq, inference_delay_ms: detail.inference_delay_ms }, null, 2);
 		var payloadLength = Number(rec.length || 0) + ' B';
 		if (rec.truncated && rec.declared_payload_len != null)
 			payloadLength = Number(rec.length || 0) + ' / ' + Number(rec.declared_payload_len) + ' B（已截断）';
@@ -687,9 +784,12 @@ return view.extend({
 		searchCount = E('span', { 'style': 'font-size:11px;opacity:.75;min-width:44px;text-align:right;' });
 
 		var metaItems = [
+			metaBox('消息序号', '#' + present(rec.seq)),
 			metaBox('捕获时间', fmtTime(rec.ts_ms)),
 			metaBox('QXDM 时间戳', rec.qxdm_ts)
 		];
+		if (shtLabel)
+			metaItems.push(metaBox('NAS 安全头 (SHT)', shtLabel));
 		if (rec.recv_mono_ms != null)
 			metaItems.push(metaBox('主机接收时间（单调毫秒）', rec.recv_mono_ms));
 		if (rec.dnn)
@@ -725,7 +825,9 @@ return view.extend({
 				E('button', { 'class': 'cbi-button cbi-button-neutral', 'style': 'padding:3px 10px;font-size:12px;', 'click': ui.hideModal }, [ '关闭' ])
 			]),
 			E('div', { 'class': 'u60-ns-detail-meta' }, metaItems),
-			(detail.inferred_name ? E('div', { 'class': 'u60-ns-warnbox' }, [ '时序提示 · ' + detail.inferred_name + '（依据 #' + detail.inference_seq + '，间隔 ' + detail.inference_delay_ms + ' ms）' ]) : ''),
+			(detail.inferred_name ? E('div', { 'class': 'u60-ns-warnbox' }, [
+				'时序提示 · ' + detail.inferred_name + (detail.inference_seq != null ? ('（依据 #' + detail.inference_seq + '，间隔 ' + detail.inference_delay_ms + ' ms）') : '')
+			]) : ''),
 			(detail.nas_encrypted || !detail.decoded || detail.message)
 				? E('div', { 'class': 'u60-ns-warnbox' }, [ detail.message || detail.reason || '该信令包含未完全解码字段，原始字节已完整保留。' ])
 				: '',
@@ -780,7 +882,7 @@ return view.extend({
 		var running = !!(this.sigStatus && this.sigStatus.running);
 		var args = running
 			? [ 'stop' ]
-			: [ 'start', String((document.getElementById('u60-sig-dur') || {}).value || '60'), String((document.getElementById('u60-sig-lim') || {}).value || '2000') ];
+			: [ 'start', String((document.getElementById('u60-sig-dur') || {}).value || '60'), String((document.getElementById('u60-sig-lim') || {}).value || '2000'), String((document.getElementById('u60-sig-mode') || {}).value || 'all') ];
 		this._pollGen = (this._pollGen || 0) + 1;
 		this._pollPromise = null;
 		ctlSig(args).then(function(res) {
@@ -823,25 +925,86 @@ return view.extend({
 		]);
 	},
 
-	handleSigExport: function() {
-		return fs.read('/tmp/u60-signaling.jsonl').then(function(raw) {
-			if (!raw) {
-				toastInfo('当前没有可导出的信令记录');
-				return;
-			}
-			var d = new Date();
-			var stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0') + '-' +
-				String(d.getHours()).padStart(2, '0') + String(d.getMinutes()).padStart(2, '0') + String(d.getSeconds()).padStart(2, '0');
-			var blob = new Blob([ raw ], { type: 'application/x-ndjson;charset=utf-8' });
+	downloadSigFile: function(fmt) {
+		var isPcap = (fmt === 'pcap' || fmt === 'pcapng');
+		var isPcapng = (fmt === 'pcapng');
+		var d = new Date();
+		var stamp = d.getFullYear() + String(d.getMonth() + 1).padStart(2, '0') + String(d.getDate()).padStart(2, '0') + '-' +
+			String(d.getHours()).padStart(2, '0') + String(d.getMinutes()).padStart(2, '0') + String(d.getSeconds()).padStart(2, '0');
+		var fname = isPcapng ? ('u60-signaling-' + stamp + '.pcapng') : (isPcap ? ('u60-signaling-' + stamp + '.pcap') : ('u60-signaling-decoded-' + stamp + '.jsonl'));
+		var mime = isPcapng ? 'application/x-pcapng' : (isPcap ? 'application/vnd.tcpdump.pcap' : 'application/x-ndjson;charset=utf-8');
+		function triggerBlob(blob) {
 			var a = document.createElement('a');
 			var url = URL.createObjectURL(blob);
 			a.href = url;
-			a.download = 'u60-signaling-' + stamp + '.jsonl';
+			a.download = fname;
 			document.body.appendChild(a);
 			a.click();
 			a.remove();
-			setTimeout(function() { URL.revokeObjectURL(url); }, 1000);
+			setTimeout(function() { URL.revokeObjectURL(url); }, 60000);
+		}
+		var sid = '';
+		try {
+			sid = (typeof rpc !== 'undefined' && rpc.getSessionID) ? rpc.getSessionID() : ((window.L && L.env && L.env.sessionid) || '');
+		} catch (e) {}
+		var headers = { 'X-U60-API': '1' };
+		if (sid && /^[0-9a-f]{32}$/i.test(sid) && sid !== '00000000000000000000000000000000')
+			headers['X-U60-Token'] = sid;
+		return fetch('/cgi-bin/u60-api?action=sig_export&format=' + encodeURIComponent(fmt), {
+			headers: headers,
+			credentials: 'same-origin'
+		}).then(function(resp) {
+			if (!resp.ok) throw new Error('HTTP ' + resp.status);
+			return resp.blob();
+		}).then(function(blob) {
+			if (!blob || !blob.size) {
+				toastInfo('当前没有可导出的信令记录');
+				return;
+			}
+			triggerBlob(blob);
+			toastInfo(isPcapng ? '已导出 Wireshark PCAPNG 文件（含包注释）' : (isPcap ? '已导出 Wireshark PCAP 文件' : '已导出带解码结果的 JSONL 文件'));
+		}).catch(function() {
+			var ctlFmt = isPcapng ? 'pcapng-b64' : (isPcap ? 'pcap-b64' : 'jsonl');
+			return fs.exec('/usr/bin/u60-ctl', [ 'signaling', 'export', ctlFmt ]).then(function(res) {
+				var out = String((res && res.stdout) || '');
+				if (isPcap) {
+					var b64 = out.replace(/\s+/g, '');
+					if (!b64) { toastInfo('当前没有可导出的信令记录'); return; }
+					var bin = atob(b64);
+					var bytes = new Uint8Array(bin.length);
+					for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+					triggerBlob(new Blob([ bytes ], { type: mime }));
+					toastInfo(isPcapng ? '已导出 Wireshark PCAPNG 文件（含包注释）' : '已导出 Wireshark PCAP 文件');
+					return;
+				}
+				if (out.trim()) {
+					triggerBlob(new Blob([ out ], { type: mime }));
+					toastInfo('已导出带解码结果的 JSONL 文件');
+					return;
+				}
+				return fs.read('/tmp/u60-signaling.jsonl').then(function(raw) {
+					if (!raw) { toastInfo('当前没有可导出的信令记录'); return; }
+					triggerBlob(new Blob([ raw ], { type: mime }));
+				});
+			}).catch(function(err) {
+				if (isPcap) {
+					ui.addNotification(null, E('p', 'PCAPNG 导出失败：' + ((err && err.message) || '请检查会话权限')), 'warning');
+					return;
+				}
+				return fs.read('/tmp/u60-signaling.jsonl').then(function(raw) {
+					if (!raw) { toastInfo('当前没有可导出的信令记录'); return; }
+					triggerBlob(new Blob([ raw ], { type: mime }));
+				});
+			});
 		});
+	},
+
+	handleSigExport: function() {
+		return this.downloadSigFile('jsonl');
+	},
+
+	handleSigExportPcap: function() {
+		return this.downloadSigFile('pcapng');
 	},
 
 	/* -------------------- Neighbor Cells Pane -------------------- */
@@ -1086,10 +1249,12 @@ return view.extend({
 	render: function() {
 		var self = this;
 
-		function makeFieldSelect(id, label, opts) {
+		function makeFieldSelect(id, label, opts, onChange) {
+			var attrs = { 'id': id, 'class': 'cbi-input-select' };
+			if (onChange) attrs.change = onChange;
 			return E('label', { 'class': 'u60-ns-field' }, [
 				E('span', {}, [ label ]),
-				E('select', { 'id': id, 'class': 'cbi-input-select' }, opts.map(function(o) {
+				E('select', attrs, opts.map(function(o) {
 					return E('option', { 'value': o[0], 'selected': o[2] ? 'selected' : null }, [ o[1] ]);
 				}))
 			]);
@@ -1132,6 +1297,16 @@ return view.extend({
 				E('div', { 'id': 'u60-sig-prog', 'class': 'u60-ns-prog' }, [ E('span') ]),
 				E('div', { 'class': 'u60-ns-toolbar' }, [
 					E('div', { 'class': 'u60-ns-ctrl-grp' }, [
+						makeFieldSelect('u60-sig-mode', '采集模式', [
+							[ 'all', '全量 RRC + NAS', true ],
+							[ 'nas', '仅明文 NAS（防覆写）' ],
+							[ 'rrc', '仅 RRC 空口' ],
+							[ 'nr', '仅 5G NR' ],
+							[ 'lte', '仅 4G LTE' ]
+						], function() {
+							var el = document.getElementById('u60-sig-mode-hint');
+							if (el) el.textContent = sigModeHint(this.value || 'all');
+						}),
 						makeFieldSelect('u60-sig-dur', '抓取时长', [
 							[ '10', '10 秒' ], [ '30', '30 秒' ], [ '60', '60 秒', true ],
 							[ '300', '5 分钟' ], [ '600', '10 分钟' ], [ '0', '持续抓取' ]
@@ -1143,14 +1318,17 @@ return view.extend({
 					E('div', { 'class': 'u60-ns-ctrl-grp' }, [
 						E('button', { 'id': 'u60-sig-toggle', 'class': 'cbi-button cbi-button-action important', 'click': function() { self.handleSigToggle(); } }, [ '开始抓取' ]),
 						E('button', { 'id': 'u60-sig-export', 'class': 'cbi-button cbi-button-neutral', 'click': function() { self.handleSigExport(); } }, [ '导出 JSONL' ]),
+						E('button', { 'id': 'u60-sig-export-pcap', 'class': 'cbi-button cbi-button-neutral', 'click': function() { self.handleSigExportPcap(); } }, [ '导出 PCAPNG' ]),
 						E('button', { 'id': 'u60-sig-clear', 'class': 'cbi-button cbi-button-reset', 'click': function() { self.handleSigClear(); } }, [ '清空记录' ])
 					])
-				])
+				]),
+				E('div', { 'id': 'u60-sig-mode-hint', 'style': 'font-size:11.5px;opacity:.78;margin-top:6px;line-height:1.45;' }, [ sigModeHint('all') ])
 			]),
 			E('div', { 'class': 'u60-ns-filterbar' }, [
 				makeFilterSelect('u60-sig-flt-rat', '制式', [ [ 'all', '全部制式' ], [ 'NR', '5G NR' ], [ 'LTE', '4G LTE' ] ], function() { self.updateSigPane(true); }),
 				makeFilterSelect('u60-sig-flt-layer', '协议层', [ [ 'all', '全部协议层' ], [ 'RRC', 'RRC 空口' ], [ 'NAS', 'NAS 核心网' ] ], function() { self.updateSigPane(true); }),
 				makeFilterSelect('u60-sig-flt-dir', '方向', [ [ 'all', '全部方向' ], [ 'downlink', '↓ 下行 (DL)' ], [ 'uplink', '↑ 上行 (UL)' ] ], function() { self.updateSigPane(true); }),
+				makeFilterSelect('u60-sig-flt-pci', '小区 PCI', [ [ 'all', '全部 PCI' ] ], function() { self.updateSigPane(true); }),
 				E('input', {
 					'id': 'u60-sig-flt-q',
 					'class': 'cbi-input-text u60-ns-query',
@@ -1164,7 +1342,7 @@ return view.extend({
 				E('table', { 'id': 'u60-sig-table', 'class': 'table u60-ns-tbl' })
 			]),
 			E('div', { 'style': 'font-size:11.5px;opacity:.72;line-height:1.6;' }, [
-				'说明：通过高通 SDX75 基带 ZTE QMI zlog 实时捕获 4G/5G RRC 与 NAS 信令。原始字节先落盘至 /tmp/u60-signaling.jsonl，再由常驻 pycrate 引擎解码并缓存；加密 NAS 自动解析外层 3GPP 安全头（MAC / SQN）并保留原始报文。'
+				'说明：信令抓取期间以最高频无休眠轮询 SDX75 ZTE QMI zlog 通道及专槽，捕获 4G/5G RRC 与 NAS 信令；原始字节落盘至 /tmp/u60-signaling.jsonl 后由常驻 pycrate 引擎解码并缓存。可通过上方「采集模式」切换全量 / 仅明文 NAS / 仅 RRC / 单制式以降低共享槽位覆写或精简输出。'
 			])
 		]);
 

@@ -15,6 +15,13 @@ extern ssize_t write(int, const void *, size_t);
 
 static const char *scenario;
 static int libraries, clients, reads;
+static size_t armed_first_count;
+static uint16_t armed_first_ids[16];
+static bool has_armed_id(uint16_t id) {
+    for (size_t i = 0; i < armed_first_count; i++)
+        if (armed_first_ids[i] == id) return true;
+    return false;
+}
 static int is_case(const char *s) { return strcmp(scenario, s) == 0; }
 void *fixture_open(const char *name, int flags) {
     (void)flags;
@@ -55,7 +62,15 @@ static int send_msg(void *h, unsigned msg, void *request, unsigned req_sz,
     (void)timeout;
     assert(h && msg == 0x0d && req_sz == 0x408 && resp_sz == 0x40c);
     uint8_t *req = request, *resp = response;
-    if (req[0] == 0x12) return is_case("arm_failure") ? -1 : 0;
+    if (req[0] == 0x12) {
+        if (is_case("arm_failure")) return -1;
+        if (armed_first_count == 0 && req[8] <= 16) {
+            armed_first_count = req[8];
+            for (size_t i = 0; i < armed_first_count; i++)
+                memcpy(&armed_first_ids[i], req + 9 + i * 2, 2);
+        }
+        return 0;
+    }
     assert(req[0] == 0x13);
     if (!strncmp(scenario, "ambr_", 5)) {
         if (req[10] != 1) return 0;
@@ -158,6 +173,33 @@ static void test_helpers(void) {
         close_qmi_service(&b); close_qmi_service(&a);
         assert(!clients && !libraries);
     }
+    /* Verify sig_parse_nas NR SHT=1/3, 0x69-0x6b, and LTE EMM/ESM coverage */
+    static const struct { const SigSource src; uint8_t pdu[16]; size_t len; const char *expect; } nas_cases[] = {
+        { {0xB80A, 0, "NR",  "5GMM", "downlink", 0, {0}}, {0x7e, 0x01, 0,0,0,0, 1, 0x7e, 0x00, 0x5d, 0x22}, 11, "Security mode command" },
+        { {0xB80A, 0, "NR",  "5GMM", "downlink", 0, {0}}, {0x7e, 0x03, 0,0,0,0, 2, 0x7e, 0x00, 0x42, 0x01}, 11, "Registration accept" },
+        { {0xB80A, 0, "NR",  "5GMM", "downlink", 0, {0}}, {0x7e, 0x00, 0x69, 0x00}, 4, "Network slice-specific authentication command" },
+        { {0xB80B, 0, "NR",  "5GMM", "uplink",   0, {0}}, {0x7e, 0x00, 0x6a, 0x00}, 4, "Network slice-specific authentication complete" },
+        { {0xB80A, 0, "NR",  "5GMM", "downlink", 0, {0}}, {0x7e, 0x00, 0x6b, 0x00}, 4, "Network slice-specific authentication result" },
+        { {0xB80B, 0, "NR",  "5GMM", "uplink",   0, {0}}, {0x7e, 0x02, 0,0,0,0, 3, 0xaa, 0xbb, 0xcc}, 10, "Security protected 5GS NAS message" },
+        { {0xB0ED, 0, "LTE", "EMM",  "uplink",   0, {0}}, {0x07, 0x41, 0x71}, 3, "Attach request" },
+        { {0xB0EC, 0, "LTE", "EMM",  "downlink", 0, {0}}, {0x37, 0,0,0,0, 1, 0x07, 0x42, 0x02}, 9, "Attach accept" },
+        { {0xB0ED, 0, "LTE", "EMM",  "uplink",   0, {0}}, {0x07, 0x43, 0x00}, 3, "Attach complete" },
+        { {0xB0EC, 0, "LTE", "EMM",  "downlink", 0, {0}}, {0x07, 0x52, 0x01}, 3, "Authentication request" },
+        { {0xB0ED, 0, "LTE", "EMM",  "uplink",   0, {0}}, {0x07, 0x53, 0x10}, 3, "Authentication response" },
+        { {0xB0EC, 0, "LTE", "EMM",  "downlink", 0, {0}}, {0x07, 0x5d, 0x22}, 3, "Security mode command" },
+        { {0xB0ED, 0, "LTE", "EMM",  "uplink",   0, {0}}, {0x27, 0,0,0,0, 4, 0xaa, 0xbb}, 8, "Security protected EMM NAS message" },
+        { {0xB0E3, 0, "LTE", "ESM",  "uplink",   0, {0}}, {0x02, 0x01, 0xd0, 0x11}, 4, "PDN connectivity request" },
+        { {0xB0E2, 0, "LTE", "ESM",  "downlink", 0, {0}}, {0x02, 0x01, 0xc1, 0x00}, 4, "Activate default EPS bearer context request" },
+        { {0xB0E3, 0, "LTE", "ESM",  "uplink",   0, {0}}, {0x02, 0x01, 0xc2, 0x00}, 4, "Activate default EPS bearer context accept" }
+    };
+    for (size_t i = 0; i < sizeof(nas_cases) / sizeof(nas_cases[0]); i++) {
+        uint8_t buf[64] = {0};
+        size_t off = (strcmp(nas_cases[i].src.rat, "NR") == 0) ? 19 : 16;
+        memcpy(buf + off, nas_cases[i].pdu, nas_cases[i].len);
+        SigParsed p = {0};
+        sig_parse_nas(&nas_cases[i].src, buf, off + nas_cases[i].len, &p);
+        assert(p.name && strcmp(p.name, nas_cases[i].expect) == 0);
+    }
 }
 int main(int argc, char **argv) {
     assert(argc == 2); scenario = argv[1];
@@ -165,6 +207,24 @@ int main(int argc, char **argv) {
     if (!strncmp(scenario, "ambr_", 5)) {
         int rc = cmd_ambr();
         assert(!clients && !libraries);
+        return rc;
+    }
+    if (!strncmp(scenario, "mode_", 5)) {
+        char *args[] = {"fixture", "stream-signaling", "records", "status", "2", "1",
+                        "fixture-id", (char *)(scenario + 5), NULL};
+        int rc = bridge_main(8, args);
+        assert(!clients && !libraries);
+        if (is_case("mode_nas")) {
+            assert(rc == 0 && has_armed_id(0xB80B) && has_armed_id(0xB0ED) && !has_armed_id(0xB821) && !has_armed_id(0xB0C0));
+        } else if (is_case("mode_rrc")) {
+            assert(rc == 0 && has_armed_id(0xB821) && has_armed_id(0xB0C0) && !has_armed_id(0xB80B) && !has_armed_id(0xB0ED));
+        } else if (is_case("mode_nr")) {
+            assert(rc == 0 && has_armed_id(0xB80B) && has_armed_id(0xB821) && !has_armed_id(0xB0ED) && !has_armed_id(0xB0C0));
+        } else if (is_case("mode_lte")) {
+            assert(rc == 0 && has_armed_id(0xB0ED) && has_armed_id(0xB0C0) && !has_armed_id(0xB80B) && !has_armed_id(0xB821));
+        } else if (is_case("mode_all")) {
+            assert(rc == 0 && has_armed_id(0xB80B) && has_armed_id(0xB821) && has_armed_id(0xB0ED) && has_armed_id(0xB0C0));
+        }
         return rc;
     }
     char *args[] = {"fixture", "stream-signaling", "records", "status", "2",

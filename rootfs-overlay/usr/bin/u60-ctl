@@ -923,6 +923,7 @@ function sig_state() {
 	st.decoder_state = worker.state || 'stopped';
 	st.decoder_warm = worker.state == 'ready';
 	st.decoder_last_error = worker.last_error || '';
+	st.capture_mode = st.capture_mode || 'all';
 	st.capture_ready = st.running && (st.capture_ready ?? (st.reason == 'running'));
 	st.decoder_cache_hits = int(worker.cache_hits || 0, 10);
 	st.decoder_cache_entries = int(worker.cache_entries || 0, 10);
@@ -1051,8 +1052,13 @@ if (cmd == 'signaling') {
 		}
 		let duration_raw = '' + (ARGV[2] ?? '60');
 		let limit_raw = '' + (ARGV[3] ?? '2000');
+		let mode_raw = lc(trim('' + (ARGV[4] ?? 'all')));
 		if (!match(duration_raw, /^[0-9]+$/) || !match(limit_raw, /^[0-9]+$/)) {
 			print('{"ok":false,"error":"invalid_capture_parameters"}\n');
+			exit(1);
+		}
+		if (!(mode_raw in ['all', 'nas', 'rrc', 'nr', 'lte'])) {
+			print('{"ok":false,"error":"invalid_capture_mode"}\n');
 			exit(1);
 		}
 		let duration = int(duration_raw, 10);
@@ -1062,7 +1068,7 @@ if (cmd == 'signaling') {
 			exit(1);
 		}
 		sig_worker_start();
-		spawn_detached(`${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
+		spawn_detached(`U60_SIGNALING_MODE=${mode_raw} ${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
 		let started = false;
 		for (let i = 0; i < 80; i++) {
 			sleep(100);
@@ -1117,6 +1123,7 @@ if (cmd == 'signaling') {
 					pci: r.pci, arfcn: r.arfcn, pdu_id: r.pdu_id,
 					length: int(r.length || 0, 10),
 					truncated: r.truncated, declared_payload_len: r.declared_payload_len,
+					source: r.source, nas_encrypted: r.nas_encrypted, nas_decrypted: r.nas_decrypted,
 					diag_observed: r.diag_observed, diag_seq: r.diag_seq, diag_item_len: r.diag_item_len
 				});
 			}
@@ -1132,14 +1139,14 @@ if (cmd == 'signaling') {
 					if (!meta || (r.capture_id && meta.capture_id != r.capture_id)) continue;
 					if (named.names && named.names[key]) r.name = named.names[key];
 					if (named.directions && named.directions[key]) r.direction = named.directions[key];
-					for (let field in ['psi', 'pti', 'cause_code', 'cause_text', 'inferred_name', 'inference_seq', 'inference_delay_ms'])
+					for (let field in ['psi', 'pti', 'cause_code', 'cause_text', 'inferred_name', 'inference_seq', 'inference_delay_ms', 'nas_encrypted', 'nas_decrypted', 'security_header_type', 'security_header_label'])
 						if (meta[field] != null) r[field] = meta[field];
 				}
 			}
 		}
 		print(sprintf('%J\n', {
 			ok: true, items, returned: length(items), total: st.count,
-			running: st.running, decoder_available: st.decoder_available
+			running: st.running, capture_mode: st.capture_mode, decoder_available: st.decoder_available
 		}));
 	} else if (action == 'detail') {
 		let seq_raw = '' + (ARGV[2] || '');
@@ -1206,7 +1213,26 @@ if (cmd == 'signaling') {
 		sig_write_state(cleared);
 		print(sprintf('%J\n', cleared));
 	} else if (action == 'export') {
-		print(fs.readfile(SIG_JSONL) || '');
+		let fmt = lc(trim('' + (ARGV[2] || 'jsonl')));
+		if (fmt == 'pcap' || fmt == 'pcap-b64' || fmt == 'pcapng' || fmt == 'pcapng-b64') {
+			if (fs.access(SIG_PYTHON) && fs.access(SIG_DECODER)) {
+				let flag = '--export-' + fmt;
+				let py_env = fs.access(SIG_RUNTIME) ? `PYTHONPATH=${sq(SIG_RUNTIME)} ` : '';
+				system(`${py_env}PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore ${sq(SIG_PYTHON)} ${sq(SIG_DECODER)} ${flag} ${sq(SIG_JSONL)} 2>/dev/null`);
+			}
+		} else if (fmt == 'raw' || !sig_decoder_ready()) {
+			let f = fs.open(SIG_JSONL, 'r');
+			if (f) {
+				while (true) {
+					let chunk = f.read(16384);
+					if (!chunk || length(chunk) == 0) break;
+					fs.stdout.write(chunk);
+				}
+				f.close();
+			}
+		} else {
+			system(`PYTHONPATH=${sq(SIG_RUNTIME)} PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore ${sq(SIG_PYTHON)} ${sq(SIG_DECODER)} --export-jsonl ${sq(SIG_JSONL)} 2>/dev/null`);
+		}
 	} else {
 		let st = sig_state();
 		print(sprintf('%J\n', st));

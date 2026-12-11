@@ -4,12 +4,15 @@
 The C capture engine owns raw framing and de-duplication. This helper performs
 3GPP ASN.1 UPER RRC & NAS decoding via pycrate without ever discarding raw PDUs.
 """
+import base64
 import hashlib
 import importlib
+import io
 import json
 import os
 import re
 import socket
+import struct
 import sys
 import time
 import warnings
@@ -22,6 +25,26 @@ from itertools import islice
 from contextlib import redirect_stdout
 
 warnings.filterwarnings("ignore", category=SyntaxWarning)
+
+
+def _import_nas_crypto():
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        "/usr/lib/u60-signaling",
+        os.path.join(os.path.dirname(script_dir), "lib", "u60-signaling"),
+        script_dir,
+    ]
+    for path in candidates:
+        if os.path.isdir(path) and path not in sys.path:
+            sys.path.insert(0, path)
+    try:
+        import u60_nas_crypto  # type: ignore
+        return u60_nas_crypto
+    except Exception:
+        return None
+
+
+NAS_CRYPTO = _import_nas_crypto()
 
 NR_RRC_TYPES = {
     "BCCH_BCH": ["BCCH_BCH_Message"],
@@ -36,6 +59,26 @@ NR_RRC_TYPES = {
     "RRC_RECONF": ["RRCReconfiguration", "DL_DCCH_Message"],
     "RRC_RECONF_COMPLETE": ["RRCReconfigurationComplete", "UL_DCCH_Message"],
     "RADIO_BEARER_CONFIG": ["RadioBearerConfig"],
+    "SIB1": ["SIB1"], "SIB2": ["SIB2"], "SIB3": ["SIB3"],
+    "SIB4": ["SIB4"], "SIB5": ["SIB5"], "SIB6": ["SIB6"],
+    "SIB7": ["SIB7"], "SIB8": ["SIB8"], "SIB9": ["SIB9"],
+}
+
+_FALLBACK_RRC_TYPES = {
+    "NR": [
+        "SIB5", "SIB4", "SIB3", "SIB2", "SIB1",
+        "SIB6", "SIB7", "SIB8", "SIB9",
+        "RadioBearerConfig", "RRCReconfiguration", "RRCReconfigurationComplete",
+        "UE_NR_Capability", "UE_MRDC_Capability",
+    ],
+    "LTE": [
+        "SystemInformationBlockType1", "UE_EUTRA_Capability",
+    ],
+}
+
+_STANDALONE_UL_RRC_TYPES = {
+    "RRCReconfigurationComplete", "UE_NR_Capability",
+    "UE_MRDC_Capability", "UE_EUTRA_Capability",
 }
 
 LTE_RRC_TYPES = {
@@ -59,11 +102,38 @@ NAS_5GSM_DIRECTIONS = {
 }
 
 SEC_HDR_NAMES = {
+    0: "Plain NAS",
     1: "Integrity protected",
     2: "Integrity protected and ciphered",
     3: "Integrity protected with new security context",
     4: "Integrity protected and ciphered with new security context",
 }
+
+SEC_HDR_ZH = {
+    0: "SHT=0 明文 NAS（无安全保护）",
+    1: "SHT=1 仅完整性保护（明文可见）",
+    2: "SHT=2 完整性保护且加密（常规加密 NAS）",
+    3: "SHT=3 新安全上下文完整性保护（通常为 Security Mode Command）",
+    4: "SHT=4 新安全上下文完整性保护且加密（Security Mode Complete）",
+}
+
+
+def nas_security_header_type(payload, rat):
+    if rat == "NR" and len(payload) >= 2 and payload[0] == 0x7E:
+        return payload[1] & 0x0F
+    if rat == "LTE" and len(payload) >= 1 and (payload[0] & 0x0F) == 7:
+        return (payload[0] >> 4) & 0x0F
+    if len(payload) >= 2 and payload[0] == 0x7E:
+        return payload[1] & 0x0F
+    if len(payload) >= 1 and (payload[0] & 0x0F) == 7:
+        return (payload[0] >> 4) & 0x0F
+    return None
+
+
+def nas_security_header_label(sht):
+    if sht is None:
+        return None
+    return SEC_HDR_ZH.get(sht, "SHT=%d %s" % (sht, SEC_HDR_NAMES.get(sht, "未知安全头类型")))
 
 WORKER_SOCKET = '/tmp/u60-signaling-worker.sock'
 CAPTURE_PATH = '/tmp/u60-signaling.jsonl'
@@ -88,6 +158,7 @@ PREWARM_MODULES = {'NAS5G': 'pycrate_mobile.NAS5G', 'NASLTE': 'pycrate_mobile.NA
                    'NR_RRC': 'pycrate_asn1dir.RRCNR', 'LTE_RRC': 'pycrate_asn1dir.RRCLTE'}
 NAME_CACHE = {}
 NAME_CACHE_LIMIT = 2048
+NAME_CACHE_GEN = 0
 NAMES_DECODE_BUDGET = 8
 NAMES_RRC_CHANNELS = (
     "DL_DCCH",
@@ -100,6 +171,9 @@ NAMES_RRC_CHANNELS = (
     "BCCH_BCH",
     "RRC_RECONF",
     "RRC_RECONF_COMPLETE",
+    "RADIO_BEARER_CONFIG",
+    "SIB1", "SIB2", "SIB3", "SIB4", "SIB5", "SIB6", "SIB7", "SIB8", "SIB9",
+    "UNKNOWN",
 )
 WORKER_STATE = {
     "pid": 0,
@@ -259,75 +333,183 @@ NAS_HINTS = {
     0x42: (3000, 2, "Registration Complete"),
 }
 
+NAS_HINTS_LTE = {
+    0x5D: (2000, 4, "Security Mode Complete"),
+    0x42: (3000, 2, "Attach Complete"),
+}
 
-def nas_context_marker(record):
-    if record.get('rat') != 'NR' or record.get('diag_observed') or record.get('truncated'):
+
+def extract_rrc_nas_pdus(value, in_nas=False):
+    """Yield raw dedicated NAS octet blobs embedded inside a decoded RRC value."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield from extract_rrc_nas_pdus(child, in_nas or key.lower().startswith(NAS_FIELD_PREFIXES))
+    elif isinstance(value, (tuple, list)):
+        if isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str):
+            yield from extract_rrc_nas_pdus(value[1], in_nas or value[0].lower().startswith(NAS_FIELD_PREFIXES))
+        else:
+            for child in value:
+                yield from extract_rrc_nas_pdus(child, in_nas)
+    elif in_nas and isinstance(value, (bytes, bytearray)) and len(value) > 0:
+        yield bytes(value)
+
+
+def _dl_dcch_embedded_nas(rat, payload):
+    """Fast UPER header extraction for DLInformationTransfer dedicatedNAS-Message without loading pycrate."""
+    if len(payload) < 5:
+        return b""
+    total_bits = len(payload) * 8
+    bit_off = None
+    nlen = 0
+    if rat == "NR" and (payload[0] >> 3) == 5 and (payload[1] & 0x80):
+        # DL-DCCH c1(1+4) + txId(2) + critExt(1) + 3 optionals(3) = 11 bits
+        if ((payload[1] >> 4) & 1) == 0:
+            nlen = ((payload[1] & 0x0F) << 3) | (payload[2] >> 5)
+            bit_off = 19
+    elif rat == "LTE" and (payload[0] >> 3) == 1 and (payload[1] >> 6) == 0 and ((payload[1] >> 3) & 0x03) == 0:
+        # DL-DCCH c1(1+4) + txId(2) + critExt(1) + c1(2) + nonCrit(1) + choice(2) = 13 bits
+        if ((payload[1] >> 2) & 1) == 0:
+            nlen = ((payload[1] & 0x03) << 5) | (payload[2] >> 3)
+            bit_off = 21
+    if bit_off is None or nlen < 2 or bit_off + nlen * 8 > total_bits:
+        return b""
+    shift = total_bits - (bit_off + nlen * 8)
+    raw_int = int.from_bytes(payload, "big")
+    return ((raw_int >> shift) & ((1 << (nlen * 8)) - 1)).to_bytes(nlen, "big")
+
+
+def _nas_marker_from_bytes(rat, payload):
+    if rat == "NR":
+        if len(payload) >= 10 and payload[0] == 0x7E and (payload[1] & 0x0F) in (1, 3):
+            if payload[7:9] == b"\x7e\x00":
+                payload = payload[7:]
+        if len(payload) >= 3 and payload[:2] == b"\x7e\x00" and payload[2] in NAS_HINTS:
+            return payload[2]
+        return 0
+    if rat == "LTE":
+        if (len(payload) >= 8 and (payload[0] & 0x0F) == 7 and ((payload[0] >> 4) in (1, 3))
+                and (payload[6] & 0x0F) == 7 and (payload[6] >> 4) == 0):
+            payload = payload[6:]
+        if len(payload) >= 2 and payload[0] == 0x07 and payload[1] in NAS_HINTS_LTE:
+            return payload[1]
+        return 0
+    return 0
+
+
+def nas_context_marker(record, cached_name=None):
+    rat = record.get("rat")
+    if rat not in ("NR", "LTE") or record.get("diag_observed") or record.get("truncated"):
         return None
-    if record.get('layer') == 'RRC':
+    if record.get("layer") == "RRC":
         # A previous UL-DCCH may already contain the response. Treat it as
         # a boundary even when its payload has not been decoded yet.
-        if record.get('direction') == 'uplink' and record.get('channel') == 'UL_DCCH':
+        if record.get("direction") == "uplink" and record.get("channel") == "UL_DCCH":
             return 0
+        if record.get("direction") == "downlink" and record.get("channel") == "DL_DCCH":
+            if cached_name:
+                low = cached_name.lower()
+                if "security mode command" in low:
+                    return 0x5D
+                if (rat == "NR" and "registration accept" in low) or (rat == "LTE" and "attach accept" in low):
+                    return 0x42
+            try:
+                payload = bytes.fromhex(record.get("payload_hex", ""))
+            except (TypeError, ValueError):
+                return None
+            embedded = _dl_dcch_embedded_nas(rat, payload)
+            if embedded:
+                marker = _nas_marker_from_bytes(rat, embedded)
+                if marker:
+                    return marker
         return None
-    if record.get('layer') not in ('NAS', '5GMM', '5GSM'):
+    if record.get("layer") not in ("NAS", "5GMM", "5GSM", "EMM", "ESM"):
         return None
-    if record.get('direction') != 'downlink':
+    if record.get("direction") != "downlink":
         return 0
     try:
-        payload = bytes.fromhex(record.get('payload_hex', ''))
+        payload = bytes.fromhex(record.get("payload_hex", ""))
     except (TypeError, ValueError):
         return 0
-    # 5GMM Security Mode Command may use integrity-only protection with a
-    # new security context (type 3). The inner plain header is then visible.
-    if len(payload) >= 11 and payload[:2] == b'\x7e\x03' and payload[7:10] == b'\x7e\x00\x5d':
-        payload = payload[7:]
-    if len(payload) >= 4 and payload[:2] == b'\x7e\x00' and payload[2] in NAS_HINTS:
-        return payload[2]
-    return 0
+    return _nas_marker_from_bytes(rat, payload)
 
 
 def diag_metadata_detail(record):
     return {
-        'decoded': False, 'reason': 'diag_metadata_only',
-        'name': record.get('name') or 'DIAG 观测（内容未知）',
-        'message': '仅采集到 DIAG 日志头。消息载荷和具体类型不可用。',
+        "decoded": False,
+        "reason": "diag_metadata_only",
+        "name": record.get("name") or "DIAG 观测（内容未知）",
+        "message": "仅采集到 DIAG 日志头。消息载荷和具体类型不可用。",
     }
 
 
-def rrc_nas_security_types(value, in_nas=False):
+def rrc_nas_security_types(value, in_nas=False, rat="NR"):
     if isinstance(value, dict):
         for key, child in value.items():
-            yield from rrc_nas_security_types(child, in_nas or key.lower().startswith(NAS_FIELD_PREFIXES))
+            yield from rrc_nas_security_types(child, in_nas or key.lower().startswith(NAS_FIELD_PREFIXES), rat)
     elif isinstance(value, tuple) and len(value) == 2 and isinstance(value[0], str):
-        yield from rrc_nas_security_types(value[1], in_nas or value[0].lower().startswith(NAS_FIELD_PREFIXES))
+        yield from rrc_nas_security_types(value[1], in_nas or value[0].lower().startswith(NAS_FIELD_PREFIXES), rat)
     elif isinstance(value, (tuple, list)):
         for child in value:
-            yield from rrc_nas_security_types(child, in_nas)
-    elif in_nas and isinstance(value, (bytes, bytearray)) and len(value) >= 8 and value[0] == 0x7e:
-        yield value[1] & 0x0f
+            yield from rrc_nas_security_types(child, in_nas, rat)
+    elif in_nas and isinstance(value, (bytes, bytearray)):
+        if rat == "NR" and len(value) >= 8 and value[0] == 0x7E:
+            yield value[1] & 0x0F
+        elif rat == "LTE" and len(value) >= 7 and (value[0] & 0x0F) == 7:
+            yield (value[0] >> 4) & 0x0F
+
+
+_TRUNCATED_RRC_C1 = {
+    ("NR", 26, 9, "UL_DCCH", 0): {
+        9: "ueCapabilityInformation",
+    },
+    ("NR", 26, 4, "DL_DCCH", 0): {
+        0: "rrcReconfiguration",
+        1: "rrcResume",
+        2: "rrcRelease",
+        3: "rrcReestablishment",
+        4: "securityModeCommand",
+        5: "dlInformationTransfer",
+        6: "ueCapabilityEnquiry",
+    },
+    ("LTE", 30, 9, "DL_DCCH", 0): {
+        4: "rrcConnectionReconfiguration",
+    },
+    ("LTE", 30, 11, "UL_DCCH", 0): {
+        7: "ueCapabilityInformation",
+    },
+}
 
 
 def decode_rrc(record):
     if record.get("truncated"):
         result = {"decoded": False, "reason": "truncated_rrc", "name": "RRC OTA (truncated)",
                   "message": "基带日志只返回了部分 RRC 载荷。"}
-        if (record.get("rat"), record.get("version"), record.get("pdu_id"),
-                record.get("channel"), record.get("segment_id")) == ("NR", 26, 9, "UL_DCCH", 0):
-            # TS 38.331 UL-DCCH-MessageType starts with a one-bit outer
-            # choice followed by the four-bit c1 index. Index 9 is the
-            # ueCapabilityInformation alternative in the bundled schema.
+        c1_map = _TRUNCATED_RRC_C1.get((
+            record.get("rat"), record.get("version"), record.get("pdu_id"),
+            record.get("channel"), record.get("segment_id"),
+        ))
+        if c1_map:
             try:
                 prefix = bytes.fromhex(record.get("payload_hex", "")[:2])
             except (TypeError, ValueError):
                 prefix = b""
-            if prefix and prefix[0] >> 3 == 9:
-                result.update(name="ueCapabilityInformation (truncated)",
-                              rrc_prefix_type="ueCapabilityInformation",
-                              message="已从 RRC 消息选择位识别类型，能力字段仍待完整载荷。")
+            if prefix and (prefix[0] & 0x80) == 0:
+                ptype = c1_map.get(prefix[0] >> 3)
+                if ptype:
+                    msg = ("已从 RRC 消息选择位识别类型，能力字段仍待完整载荷。"
+                           if ptype == "ueCapabilityInformation"
+                           else "已从 RRC 消息选择位识别类型，完整字段仍待完整载荷。")
+                    result.update(name="%s (truncated)" % ptype, rrc_prefix_type=ptype, message=msg)
         return result
     rat = record.get("rat")
     channel = record.get("channel")
     candidates = {"NR": NR_RRC_TYPES, "LTE": LTE_RRC_TYPES}.get(rat, {}).get(channel)
+    strict_roundtrip = False
+    if not candidates and rat == "NR" and record.get("pdu_id") == 22:
+        candidates = ["SIB5"]
+    elif not candidates:
+        candidates = _FALLBACK_RRC_TYPES.get(rat)
+        strict_roundtrip = True
     if not candidates:
         return {
             "decoded": False,
@@ -346,6 +528,8 @@ def decode_rrc(record):
         try:
             pdu = getattr(definitions, type_name)
             pdu.from_uper(payload)
+            if strict_roundtrip and pdu.to_uper() != payload:
+                continue
             value = pdu()
             result = {
                 "decoded": True,
@@ -354,24 +538,87 @@ def decode_rrc(record):
                 "value": json_value(value),
                 "text": pdu.to_asn1(),
             }
-            name = rrc_message_name(value)
+            if record.get("direction") not in ("uplink", "downlink"):
+                result["direction"] = "uplink" if type_name in _STANDALONE_UL_RRC_TYPES else "downlink"
+            name = rrc_message_name(value) or (type_name.lower() if type_name.startswith("SIB") else type_name)
             if name:
                 result["name"] = name
-            if carries_ciphered_nas(value):
-                if rat == 'NR':
-                    result['nas_security_types'] = list(rrc_nas_security_types(value))
-                result.update(
-                    name=(name or type_name) + " / NAS（已加密）",
-                    nas_encrypted=True,
-                    message="外层 RRC ASN.1 已完整解码；内嵌 dedicatedNAS-Message 载荷受安全加密保护。",
+            nas_pdus = list(extract_rrc_nas_pdus(value))
+            if nas_pdus:
+                embedded = []
+                for blob in nas_pdus:
+                    nas_rec = {
+                        "rat": rat,
+                        "direction": record.get("direction"),
+                        "payload_hex": blob.hex(),
+                    }
+                    for ctx_k in ("capture_id", "seq", "recv_mono_ms"):
+                        if ctx_k in record:
+                            nas_rec[ctx_k] = record[ctx_k]
+                    embedded.append(decode_nas(nas_rec))
+                text_parts = [result["text"]]
+                for idx, nas_det in enumerate(embedded, 1):
+                    label = nas_det.get("name") or ("NAS #%d" % idx)
+                    if nas_det.get("text"):
+                        text_parts.append("\n=== Embedded NAS #%d: %s ===\n%s" % (idx, label, nas_det["text"]))
+                result["text"] = "\n".join(text_parts)
+                emb_trees = [d["value"] for d in embedded if d.get("value") is not None]
+                if isinstance(result.get("value"), dict) and emb_trees:
+                    result["value"]["_embeddedNAS"] = emb_trees[0] if len(emb_trees) == 1 else emb_trees
+                result["embedded_nas"] = [
+                    {
+                        "name": d.get("name"),
+                        "nas_encrypted": bool(d.get("nas_encrypted")),
+                        "nas_decrypted": bool(d.get("nas_decrypted")),
+                        "security_header_type": d.get("security_header_type"),
+                        "security_header_label": d.get("security_header_label"),
+                    }
+                    for d in embedded
+                ]
+                primary_sht = next(
+                    (d for d in embedded if d.get("nas_encrypted") and not d.get("nas_decrypted") and d.get("security_header_type") is not None),
+                    next((d for d in embedded if d.get("security_header_type") is not None), None),
                 )
+                if primary_sht is not None:
+                    result["security_header_type"] = primary_sht["security_header_type"]
+                    result["security_header_label"] = primary_sht.get("security_header_label")
+                for nas_det in embedded:
+                    for field in ("psi", "pti", "cause_code", "cause_text", "dnn", "five_qi"):
+                        if field in nas_det and field not in result:
+                            result[field] = nas_det[field]
+                still_ciphered = [d for d in embedded if d.get("nas_encrypted") and not d.get("nas_decrypted")]
+                decrypted_any = any(d.get("nas_decrypted") for d in embedded)
+                if still_ciphered:
+                    result["nas_security_types"] = list(rrc_nas_security_types(value, rat=rat))
+                    result.update(
+                        name=(name or type_name) + " / NAS（已加密）",
+                        nas_encrypted=True,
+                        message="外层 RRC ASN.1 已完整解码；内嵌 dedicatedNAS-Message 载荷受安全加密保护（已解析外层安全头 MAC / SQN）。",
+                    )
+                else:
+                    nas_names = []
+                    for d in embedded:
+                        lbl = d.get("name")
+                        if lbl and lbl not in nas_names:
+                            nas_names.append(lbl)
+                    if nas_names:
+                        result["name"] = (name or type_name) + " / " + " + ".join(nas_names)
+                    if decrypted_any:
+                        result["nas_encrypted"] = False
+                        result["nas_decrypted"] = True
+                        result["message"] = "外层 RRC ASN.1 与内嵌加密 NAS 已解密并完整解码。"
             return result
         except Exception as exc:
             errors.append({"asn1_type": type_name, "error": "%s: %s" % (type(exc).__name__, exc)})
     return {
         "decoded": False,
-        "reason": "rrc_decode_failed",
-        "message": "RRC ASN.1 解码失败，已保留原始数据。",
+        "reason": "unsupported_rrc_channel" if strict_roundtrip else "rrc_decode_failed",
+        "message": (
+            "RRC 信道未映射（日志 %s，版本 %s，PDU %s），已保留原始数据。" % (
+                record.get('log_id', '?'), record.get('version', '?'), record.get('pdu_id', '?'))
+            if strict_roundtrip
+            else "RRC ASN.1 解码失败，已保留原始数据。"
+        ),
         "errors": errors,
     }
 
@@ -427,27 +674,13 @@ def gsm_metadata(msg):
     return metadata
 
 
-def decode_nas(record):
-    payload = bytes.fromhex(record.get("payload_hex", ""))
-    if ciphered_nas(payload):
-        hdr_tree, hdr_text = parse_ciphered_nas_header(payload, record.get("rat"))
-        return {
-            "decoded": bool(hdr_tree is not None),
-            "decoder": "3gpp-sec-hdr",
-            "name": "NAS（已加密）",
-            "nas_encrypted": True,
-            "reason": "ciphered_nas",
-            "value": hdr_tree,
-            "text": hdr_text,
-            "message": "NAS 安全头指示内层载荷已加密（内层消息类型不可见），以下展示外层明文安全头（MAC / SQN）与原始字节。",
-        }
-    if record.get("rat") == "NR":
+def _parse_plain_nas(rat, direction, payload):
+    if rat == "NR":
         nas = decoder_module("NAS5G", "pycrate_mobile.NAS5G")
         msg, err = nas.parse_NAS5G(payload)
-    elif record.get("rat") == "LTE":
+    elif rat == "LTE":
         nas = decoder_module("NASLTE", "pycrate_mobile.NASLTE")
         pd = payload[0] & 15 if payload else None
-        direction = record.get("direction")
         if pd == 2:
             msg, err = nas.parse_NASLTE_MO(payload, sec_hdr=False)
         elif pd != 7:
@@ -473,7 +706,7 @@ def decode_nas(record):
         "value": nas_text_tree(text) if text else None,
         "text": text,
     }
-    if result['decoded'] and record.get('rat') == 'NR':
+    if result['decoded'] and rat == 'NR':
         result.update(gsm_metadata(msg))
     labels = []
 
@@ -502,6 +735,122 @@ def decode_nas(record):
     return result
 
 
+def _plausible_null_cipher_inner(rat, inner):
+    if rat == "NR":
+        return len(inner) >= 3 and inner[0] == 0x7E and inner[1] == 0x00 and 0x41 <= inner[2] <= 0x6B
+    if rat == "LTE":
+        if len(inner) < 2:
+            return False
+        return (inner[0] == 0x07 and 0x41 <= inner[1] <= 0x64) or (
+            (inner[0] & 0x0F) == 0x02 and 0xC1 <= inner[1] <= 0xE8)
+    return False
+
+
+def decode_nas(record):
+    payload = bytes.fromhex(record.get("payload_hex", ""))
+    rat = record.get("rat")
+    direction = record.get("direction")
+    sht = nas_security_header_type(payload, rat)
+    sht_label = nas_security_header_label(sht)
+
+    def _with_sht(out):
+        if sht is not None:
+            out["security_header_type"] = sht
+            out["security_header_label"] = sht_label
+        return out
+
+    if ciphered_nas(payload):
+        hdr_tree, hdr_text = parse_ciphered_nas_header(payload, rat)
+        null_inner = payload[7:] if (rat == "NR" and len(payload) >= 10) else (
+            payload[6:] if (rat == "LTE" and len(payload) >= 8) else b"")
+        if null_inner and _plausible_null_cipher_inner(rat, null_inner):
+            plain_res = _parse_plain_nas(rat, direction, null_inner)
+            if plain_res.get("decoded"):
+                inner_name = plain_res.get("name") or plain_res.get("decoder_class") or "NAS"
+                alg = "NEA0" if rat == "NR" else "EEA0"
+                out = {
+                    "decoded": True,
+                    "decoder": "pycrate+null-cipher",
+                    "decoder_class": plain_res.get("decoder_class"),
+                    "decode_error": plain_res.get("decode_error", 0),
+                    "name": "%s（空加密明文）" % inner_name,
+                    "nas_decrypted": True,
+                    "nas_encrypted": False,
+                    "cipher_alg": alg,
+                    "value": {
+                        "_securityHeader": hdr_tree,
+                        "_decryption": {"alg": alg, "key_source": "null_cipher"},
+                        "nas": plain_res.get("value"),
+                    },
+                    "text": "%s\n\n=== Null-Cipher Plaintext NAS (%s) ===\n%s" % (
+                        hdr_text or "", alg, plain_res.get("text") or ""),
+                    "message": "外层安全头标记加密（SHT=2/4），但内层为 %s 空加密明文，已完整解码。" % alg,
+                }
+                for extra in ("outer_name", "inner_name", "psi", "pti", "cause_code", "cause_text", "dnn", "five_qi"):
+                    if extra in plain_res:
+                        out[extra] = plain_res[extra]
+                return _with_sht(out)
+        if NAS_CRYPTO is not None and NAS_CRYPTO.active_key_fingerprint() and rat in ("NR", "LTE"):
+            dec = NAS_CRYPTO.try_decrypt_nas(
+                payload,
+                rat,
+                direction,
+                capture_id=record.get("capture_id"),
+                validator=lambda plain: bool(_parse_plain_nas(rat, direction, plain).get("decoded")),
+            )
+            if dec is not None:
+                inner = _parse_plain_nas(rat, direction, dec["plaintext"])
+                if inner.get("decoded"):
+                    inner_name = inner.get("name") or inner.get("decoder_class") or "NAS"
+                    dec_meta = {
+                        "alg": dec["alg_name"],
+                        "count": dec["count"],
+                        "bearer": dec["bearer"],
+                        "direction_bit": dec["direction_bit"],
+                        "key_source": dec["key_source"],
+                    }
+                    combined_text = "%s\n\n=== Decrypted NAS (%s, COUNT=%d) ===\n%s" % (
+                        hdr_text or "",
+                        dec["alg_name"],
+                        dec["count"],
+                        inner.get("text") or "",
+                    )
+                    out = {
+                        "decoded": True,
+                        "decoder": "%s+decrypt" % (inner.get("decoder") or "pycrate"),
+                        "decoder_class": inner.get("decoder_class"),
+                        "decode_error": inner.get("decode_error", 0),
+                        "name": "%s（已解密）" % inner_name,
+                        "nas_decrypted": True,
+                        "nas_encrypted": False,
+                        "cipher_alg": dec["alg_name"],
+                        "count": dec["count"],
+                        "value": {
+                            "_securityHeader": hdr_tree,
+                            "_decryption": dec_meta,
+                            "nas": inner.get("value"),
+                        },
+                        "text": combined_text,
+                        "message": "已使用本地配置密钥（%s, COUNT=%d）解密并完整解析 NAS 载荷。" % (
+                            dec["alg_name"], dec["count"]),
+                    }
+                    for extra in ("outer_name", "inner_name", "psi", "pti", "cause_code", "cause_text", "dnn", "five_qi"):
+                        if extra in inner:
+                            out[extra] = inner[extra]
+                    return _with_sht(out)
+        return _with_sht({
+            "decoded": bool(hdr_tree is not None),
+            "decoder": "3gpp-sec-hdr",
+            "name": "NAS（已加密）",
+            "nas_encrypted": True,
+            "reason": "ciphered_nas",
+            "value": hdr_tree,
+            "text": hdr_text,
+            "message": "NAS 安全头指示内层载荷已加密（内层消息类型不可见），以下展示外层明文安全头（MAC / SQN）与原始字节。",
+        })
+    return _with_sht(_parse_plain_nas(rat, direction, payload))
+
+
 def inferred_nas_direction(record):
     """Infer only missing B800 5GSM direction; preserve known source direction."""
     if record.get("direction") not in (None, "", "unknown"):
@@ -517,6 +866,25 @@ def inferred_nas_direction(record):
     return NAS_5GSM_DIRECTIONS.get(payload[3])
 
 
+def _observe_record_nas(capture_id, record):
+    rat = record.get("rat")
+    if rat not in ("NR", "LTE") or record.get("diag_observed") or record.get("truncated"):
+        return
+    try:
+        payload = bytes.fromhex(record.get("payload_hex", ""))
+    except (TypeError, ValueError):
+        return
+    if not payload:
+        return
+    layer = record.get("layer")
+    if layer in ("NAS", "5GMM", "5GSM", "EMM", "ESM"):
+        NAS_CRYPTO.observe_nas_bytes(capture_id, rat, payload)
+    elif layer == "RRC" and record.get("channel") == "DL_DCCH":
+        embedded = _dl_dcch_embedded_nas(rat, payload)
+        if embedded:
+            NAS_CRYPTO.observe_nas_bytes(capture_id, rat, embedded)
+
+
 class CaptureIndex:
     """Index complete JSONL records from one capture, advancing in bounded batches."""
     def __init__(self):
@@ -525,22 +893,30 @@ class CaptureIndex:
         self.discard_line = False
         self.prefix = b''
         self.mtime = None
+        self.crypto_fp = ''
         self.entries = {}
         self.context = {}
         self.last_nas = None
+        self.plain_nas = []
+        self.rrc_candidates = []
+        self._pair_cache = None
+        self._pair_cache_sig = None
         self.pending = False
 
     def refresh(self, handle):
         info = os.fstat(handle.fileno())
         identity = (info.st_dev, info.st_ino)
+        cur_fp = NAS_CRYPTO.active_key_fingerprint() if NAS_CRYPTO is not None else ''
         # The producer may truncate and regrow the same inode between polls.
         # Its first record begins with capture_id. Appending preserves this prefix.
         handle.seek(0)
         prefix = handle.read(min(info.st_size, 256))
         if (self.identity != identity or info.st_size < self.size or not prefix.startswith(self.prefix)
-                or (info.st_size == self.size and self.mtime != info.st_mtime_ns)):
+                or (info.st_size == self.size and self.mtime != info.st_mtime_ns)
+                or cur_fp != self.crypto_fp):
             self.__init__()
             self.identity = identity
+        self.crypto_fp = cur_fp
         self.prefix, self.mtime = prefix, info.st_mtime_ns
         self.size = info.st_size
         handle.seek(self.offset)
@@ -568,15 +944,45 @@ class CaptureIndex:
                 key = detail_cache_key(record)
             except (ValueError, TypeError, RecursionError):
                 continue
-            eligible = not record.get('diag_observed') and (record.get('layer') != 'RRC' or record.get('channel') in NAMES_RRC_CHANNELS)
+            eligible = not record.get('diag_observed') and (
+                record.get('layer') != 'RRC' or record.get('channel') in NAMES_RRC_CHANNELS)
             self.entries[seq] = (start, len(line), key, eligible)
             identity = record.get('capture_id')
+            if cur_fp:
+                _observe_record_nas(identity, record)
             received = record.get('recv_mono_ms')
             if isinstance(identity, str) and identity and type(received) is int and received >= 0:
-                self.context[seq] = (identity, received, self.last_nas, record.get('direction'), record.get('layer'))
-                marker = nas_context_marker(record)
+                self.context[seq] = (identity, received, self.last_nas, record.get('direction'), record.get('layer'), record.get('rat'))
+                cached_entry = NAME_CACHE.get(key)
+                cached_name = cached_entry[0] if cached_entry else None
+                marker = nas_context_marker(record, cached_name=cached_name)
                 if marker is not None:
-                    self.last_nas = (identity, seq, received, marker)
+                    self.last_nas = (identity, seq, received, record.get('rat'), marker)
+                if (not record.get('diag_observed') and not record.get('truncated')
+                        and record.get('layer') in ('NAS', '5GMM', '5GSM', 'EMM', 'ESM')
+                        and record.get('direction') in ('uplink', 'downlink')):
+                    try:
+                        nas_raw = bytes.fromhex(record.get('payload_hex', ''))
+                    except (TypeError, ValueError):
+                        nas_raw = b''
+                    if nas_raw and not ciphered_nas(nas_raw):
+                        nas_lbl = cached_name or record.get('name') or record.get('channel') or 'NAS'
+                        self.plain_nas.append((seq, identity, received, record.get('rat'), record.get('direction'), nas_lbl, key, len(nas_raw)))
+                        if len(self.plain_nas) > 1000:
+                            self.plain_nas.pop(0)
+                elif (not record.get('diag_observed') and not record.get('truncated')
+                      and record.get('layer') == 'RRC'
+                      and record.get('channel') in ('UL_DCCH', 'DL_DCCH')
+                      and record.get('rat') in ('NR', 'LTE')
+                      and record.get('direction') in ('uplink', 'downlink')):
+                    try:
+                        rrc_len = len(bytes.fromhex(record.get('payload_hex', '')))
+                    except (TypeError, ValueError):
+                        rrc_len = 0
+                    if rrc_len > 0:
+                        self.rrc_candidates.append((seq, identity, received, record.get('rat'), record.get('direction'), key, rrc_len))
+                        if len(self.rrc_candidates) > 2000:
+                            self.rrc_candidates.pop(0)
             else:
                 self.context.pop(seq, None)
                 self.last_nas = None
@@ -586,21 +992,87 @@ class CaptureIndex:
                 self.context.pop(oldest, None)
         self.pending = (self.offset >= stop or scanned == 2048) and self.offset < self.size
 
-    def nas_hint(self, seq, identity, received):
+    def nas_hint(self, seq, identity, received, rat=None):
         if not isinstance(identity, str) or not identity or type(received) is not int:
             return None
         source = self.context.get(seq)
         if source is None or source[:2] != (identity, received) or source[2] is None:
             return None
-        capture, prior_seq, prior_time, marker = source[2]
-        if capture != identity or prior_seq >= seq or marker not in NAS_HINTS:
+        capture, prior_seq, prior_time, prior_rat, marker = source[2]
+        if rat is not None and prior_rat != rat:
             return None
-        window, security_type, label = NAS_HINTS[marker]
+        hints = NAS_HINTS if prior_rat == 'NR' else (NAS_HINTS_LTE if prior_rat == 'LTE' else {})
+        if capture != identity or prior_seq >= seq or marker not in hints:
+            return None
+        window, security_type, label = hints[marker]
         delta = received - prior_time
         if 0 < delta <= window:
             return {'inferred_name': '可能是 ' + label, 'inference_seq': prior_seq,
                     'inference_delay_ms': delta, 'security_type': security_type}
         return None
+
+    def _compute_pair_map(self, name_snapshot=None, nc_gen=0):
+        sig = (len(self.plain_nas), len(self.rrc_candidates), nc_gen)
+        if self._pair_cache is not None and self._pair_cache_sig == sig:
+            return self._pair_cache
+        cache_view = name_snapshot if name_snapshot is not None else {}
+        edges = []
+        for r_seq, r_cid, r_time, r_rat, r_dir, r_key, r_len in self.rrc_candidates:
+            cached = cache_view.get(r_key)
+            if cached is not None:
+                fields = cached[2] or {}
+                if not fields.get('nas_encrypted') or fields.get('nas_decrypted'):
+                    continue
+                if fields.get('nas_security_types') == [4] or fields.get('security_header_type') == 4:
+                    continue
+            min_overhead = 7 if r_rat == 'NR' else 6
+            expected_overhead = 10 if r_rat == 'NR' else 9
+            for n_seq, n_cid, n_time, n_rat, n_dir, n_lbl, n_key, n_len in self.plain_nas:
+                if n_cid != r_cid or n_rat != r_rat or n_dir != r_dir or n_seq == r_seq:
+                    continue
+                if r_len < n_len + min_overhead:
+                    continue
+                delta = n_time - r_time
+                if r_dir == 'uplink':
+                    if not (-120 <= delta <= 20):
+                        continue
+                    pref = 0 if delta <= 0 else 1
+                else:
+                    if not (-20 <= delta <= 120):
+                        continue
+                    pref = 0 if delta >= 0 else 1
+                len_diff = abs((r_len - n_len) - expected_overhead)
+                score = (pref, abs(delta), len_diff, abs(r_seq - n_seq))
+                edges.append((score, r_seq, n_seq, abs(delta), n_lbl, n_key))
+        edges.sort(key=lambda item: item[0])
+        pairs = {}
+        used_rrc = set()
+        used_nas = set()
+        for _, r_seq, n_seq, abs_delta, n_lbl, n_key in edges:
+            if r_seq in used_rrc or n_seq in used_nas:
+                continue
+            used_rrc.add(r_seq)
+            used_nas.add(n_seq)
+            pairs[r_seq] = {
+                'nas_seq': n_seq,
+                'nas_label': n_lbl,
+                'nas_key': n_key,
+                'inference_seq': n_seq,
+                'inference_delay_ms': abs_delta,
+                'paired_plain_nas': True,
+            }
+        self._pair_cache = pairs
+        self._pair_cache_sig = sig
+        return pairs
+
+    def paired_plain_nas(self, seq, identity, received, rat, direction, name_snapshot=None, nc_gen=0):
+        if (not isinstance(identity, str) or not identity or type(received) is not int
+                or rat not in ('NR', 'LTE') or direction not in ('uplink', 'downlink')):
+            return None
+        pair = self._compute_pair_map(name_snapshot=name_snapshot, nc_gen=nc_gen).get(seq)
+        if not pair:
+            return None
+        return dict(pair)
 
     def read(self, handle, seq):
         entry = self.entries.get(seq)
@@ -650,7 +1122,7 @@ def update_worker_state(**changes):
 
 def detail_cache_key(record):
     parts = [
-        6,
+        10,
         record.get("direction"),
         record.get("rat"),
         record.get("layer"),
@@ -660,6 +1132,10 @@ def detail_cache_key(record):
         record.get("truncated", False),
         record.get("payload_hex", ""),
     ]
+    if NAS_CRYPTO is not None:
+        key_fp = NAS_CRYPTO.active_key_fingerprint()
+        if key_fp:
+            parts.append(key_fp)
     raw = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -674,7 +1150,7 @@ def cached_detail(key):
 
 
 def decode_record_cached(record):
-    global DETAIL_CACHE_BYTES
+    global DETAIL_CACHE_BYTES, NAME_CACHE_GEN
     if record.get('diag_observed') is True:
         return diag_metadata_detail(record), False
     key = detail_cache_key(record)
@@ -707,8 +1183,20 @@ def decode_record_cached(record):
                 DETAIL_CACHE_BYTES -= len(DETAIL_CACHE.pop(next(iter(DETAIL_CACHE))))
             DETAIL_CACHE[key] = encoded
             DETAIL_CACHE_BYTES += len(encoded)
-        NAME_CACHE[key] = (detail.get('name'), detail.get('direction'),
-                           {k: detail[k] for k in ('psi', 'pti', 'cause_code', 'cause_text', 'nas_encrypted', 'nas_security_types') if k in detail})
+        NAME_CACHE[key] = (
+            detail.get('name'),
+            detail.get('direction'),
+            {
+                k: detail[k]
+                for k in (
+                    'psi', 'pti', 'cause_code', 'cause_text',
+                    'nas_encrypted', 'nas_decrypted', 'nas_security_types',
+                    'security_header_type', 'security_header_label',
+                )
+                if k in detail
+            },
+        )
+        NAME_CACHE_GEN += 1
         if len(NAME_CACHE) > NAME_CACHE_LIMIT:
             NAME_CACHE.pop(next(iter(NAME_CACHE)))
     with STATE_LOCK:
@@ -767,18 +1255,14 @@ class DecodeLane:
 def decode_names(path, limit, lane=None):
     names, directions, metadata = {}, {}, {}
     misses = []
-    contexts = {}
+    row_contexts = []
     with INDEX_LOCK:
         try:
             with open(path, 'rb') as handle:
                 CAPTURE_INDEX.refresh(handle)
                 rows = [(seq, CAPTURE_INDEX.entries[seq]) for seq in islice(reversed(CAPTURE_INDEX.entries), limit)]
                 for seq, (_, _, key, eligible) in rows:
-                    context = CAPTURE_INDEX.context.get(seq)
-                    if context is not None:
-                        identity, received, _, direction, layer = context
-                        hint = CAPTURE_INDEX.nas_hint(seq, identity, received) if (direction, layer) == ('uplink', 'RRC') else None
-                        contexts[seq] = (identity, hint)
+                    row_contexts.append((seq, key, CAPTURE_INDEX.context.get(seq)))
                     if eligible and key not in NAME_CACHE and len(misses) < NAMES_DECODE_BUDGET:
                         record = CAPTURE_INDEX.read(handle, seq)
                         if record is not None:
@@ -793,6 +1277,19 @@ def decode_names(path, limit, lane=None):
         else:
             lane.enqueue_name(key, record)
     with CACHE_LOCK:
+        name_snap = dict(NAME_CACHE)
+        nc_gen = NAME_CACHE_GEN
+    contexts = {}
+    with INDEX_LOCK:
+        for seq, _, context in row_contexts:
+            if context is not None:
+                identity, received, _, direction, layer, rat = context
+                paired = CAPTURE_INDEX.paired_plain_nas(
+                    seq, identity, received, rat, direction, name_snapshot=name_snap, nc_gen=nc_gen
+                ) if layer == 'RRC' else None
+                hint = paired or (CAPTURE_INDEX.nas_hint(seq, identity, received, rat=rat) if (direction, layer) == ('uplink', 'RRC') else None)
+                contexts[seq] = (identity, hint)
+    with CACHE_LOCK:
         for seq, (_, _, key, _) in rows:
             name, direction, fields = NAME_CACHE.get(key, (None, None, None))
             if name:
@@ -804,7 +1301,16 @@ def decode_names(path, limit, lane=None):
                 item = dict(fields or {})
                 if identity is not None:
                     item['capture_id'] = identity
-                if hint and name and name.startswith('ulInformationTransfer / ') and item.get('nas_security_types') == [hint['security_type']]:
+                if hint and hint.get('paired_plain_nas'):
+                    if item.get('nas_encrypted') and not item.get('nas_decrypted'):
+                        n_lbl = (NAME_CACHE.get(hint['nas_key']) or (None,))[0] or hint['nas_label']
+                        item.update(
+                            inferred_name='关联明文 NAS #%d: %s' % (hint['nas_seq'], n_lbl),
+                            inference_seq=hint['inference_seq'],
+                            inference_delay_ms=hint['inference_delay_ms'],
+                            paired_plain_nas=True,
+                        )
+                elif hint and name and name.startswith('ulInformationTransfer / ') and item.get('nas_security_types') == [hint['security_type']]:
                     item.update({k: v for k, v in hint.items() if k != 'security_type'})
                 item.pop('nas_security_types', None)
                 metadata[str(seq)] = item
@@ -847,14 +1353,49 @@ def parse_command(frame):
     return command
 
 
-def with_nas_hint(record, detail):
-    if (record.get('rat'), record.get('layer'), record.get('channel'), record.get('direction')) != (
-            'NR', 'RRC', 'UL_DCCH', 'uplink') or not detail.get('nas_encrypted'):
+def with_nas_hint(record, detail, path=None):
+    if (record.get('rat') not in ('NR', 'LTE') or record.get('layer') != 'RRC'
+            or record.get('channel') not in ('UL_DCCH', 'DL_DCCH')
+            or not detail.get('nas_encrypted') or detail.get('nas_decrypted')):
         return detail
-    if not (detail.get('name') or '').startswith('ulInformationTransfer / '):
-        return detail
+    with CACHE_LOCK:
+        name_snap = dict(NAME_CACHE)
+        nc_gen = NAME_CACHE_GEN
     with INDEX_LOCK:
-        hint = CAPTURE_INDEX.nas_hint(record['seq'], record.get('capture_id'), record.get('recv_mono_ms'))
+        paired = CAPTURE_INDEX.paired_plain_nas(
+            record['seq'], record.get('capture_id'), record.get('recv_mono_ms'),
+            record.get('rat'), record.get('direction'), name_snapshot=name_snap, nc_gen=nc_gen,
+        )
+        hint = None
+        if paired is None and (record.get('channel'), record.get('direction')) == ('UL_DCCH', 'uplink') and (detail.get('name') or '').startswith('ulInformationTransfer / '):
+            hint = CAPTURE_INDEX.nas_hint(record['seq'], record.get('capture_id'), record.get('recv_mono_ms'), rat=record.get('rat'))
+    if paired is not None:
+        with CACHE_LOCK:
+            n_lbl = (NAME_CACHE.get(paired['nas_key']) or (None,))[0]
+        if not n_lbl:
+            target_path = path or CAPTURE_PATH
+            nas_rec = None
+            with INDEX_LOCK:
+                try:
+                    with open(target_path, 'rb') as handle:
+                        CAPTURE_INDEX.refresh(handle)
+                        nas_rec = CAPTURE_INDEX.read(handle, paired['nas_seq'])
+                except OSError:
+                    nas_rec = None
+            if nas_rec is not None:
+                try:
+                    nas_det, _ = decode_record_cached(nas_rec)
+                    n_lbl = nas_det.get('name')
+                except Exception:
+                    n_lbl = None
+        n_lbl = n_lbl or paired['nas_label']
+        return dict(
+            detail,
+            inferred_name='关联明文 NAS #%d: %s' % (paired['nas_seq'], n_lbl),
+            inference_seq=paired['inference_seq'],
+            inference_delay_ms=paired['inference_delay_ms'],
+            paired_plain_nas=True,
+        )
     if hint and detail.get('nas_security_types') == [hint['security_type']]:
         return dict(detail, **{k: v for k, v in hint.items() if k != 'security_type'})
     return detail
@@ -1045,13 +1586,291 @@ def worker_main():
         lock_file.close()
 
 
+_PCAP_RRC_DISSECTORS = {
+    ("NR", "UL_CCCH"): "nr-rrc.ul.ccch",
+    ("NR", "UL_CCCH1"): "nr-rrc.ul.ccch1",
+    ("NR", "DL_CCCH"): "nr-rrc.dl.ccch",
+    ("NR", "UL_DCCH"): "nr-rrc.ul.dcch",
+    ("NR", "DL_DCCH"): "nr-rrc.dl.dcch",
+    ("NR", "BCCH_BCH"): "nr-rrc.bcch.bch",
+    ("NR", "BCCH_DL_SCH"): "nr-rrc.bcch.dl.sch",
+    ("NR", "PCCH"): "nr-rrc.pcch",
+    ("NR", "MCCH"): "nr-rrc.mcch",
+    ("NR", "RRC_RECONF"): "nr-rrc.rrc_reconf",
+    ("NR", "RRC_RECONF_COMPLETE"): "nr-rrc.rrc_reconf_comp",
+    ("NR", "RADIO_BEARER_CONFIG"): "nr-rrc.rb_config",
+    ("NR", "SIB1"): "nr-rrc.sib1",
+    ("NR", "SIB2"): "nr-rrc.sib2",
+    ("NR", "SIB3"): "nr-rrc.sib3",
+    ("NR", "SIB4"): "nr-rrc.sib4",
+    ("NR", "SIB5"): "nr-rrc.sib5",
+    ("NR", "SIB6"): "nr-rrc.sib6",
+    ("NR", "SIB7"): "nr-rrc.sib7",
+    ("NR", "SIB8"): "nr-rrc.sib8",
+    ("NR", "SIB9"): "nr-rrc.sib9",
+    ("LTE", "UL_CCCH"): "lte-rrc.ul.ccch",
+    ("LTE", "DL_CCCH"): "lte-rrc.dl.ccch",
+    ("LTE", "UL_DCCH"): "lte-rrc.ul.dcch",
+    ("LTE", "DL_DCCH"): "lte-rrc.dl.dcch",
+    ("LTE", "BCCH_BCH"): "lte-rrc.bcch.bch",
+    ("LTE", "BCCH_DL_SCH"): "lte-rrc.bcch.dl.sch",
+    ("LTE", "PCCH"): "lte-rrc.pcch",
+    ("LTE", "MCCH"): "lte-rrc.mcch",
+}
+
+
+def _pcap_dissector_name(record):
+    rat = record.get("rat")
+    layer = record.get("layer")
+    if layer == "RRC":
+        if rat == "NR" and record.get("channel") == "UNKNOWN" and record.get("pdu_id") == 22:
+            return "nr-rrc.sib5"
+        return _PCAP_RRC_DISSECTORS.get((rat, record.get("channel")))
+    if layer in ("NAS", "5GMM", "5GSM", "EMM", "ESM"):
+        if rat == "NR":
+            return "nas-5gs"
+        if rat == "LTE":
+            return "nas-eps"
+    return None
+
+
+def _load_records_and_details(path, decode_details=True):
+    records = []
+    if not os.path.exists(path):
+        return records
+    with INDEX_LOCK:
+        with open(path, 'rb') as handle:
+            CAPTURE_INDEX.refresh(handle)
+    with open(path, 'r', encoding='utf-8', errors='replace') as handle:
+        for line in handle:
+            if not line.endswith('\n'):
+                continue
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except Exception:
+                continue
+            if isinstance(record, dict):
+                records.append(record)
+    if not decode_details:
+        return [(r, None) for r in records]
+    pass1 = []
+    for record in records:
+        if record.get('diag_observed') is True:
+            detail = diag_metadata_detail(record)
+        else:
+            detail, _ = decode_record_cached(record)
+        pass1.append((record, detail))
+    return [(record, detail if record.get('diag_observed') is True else with_nas_hint(record, detail, path=path))
+            for record, detail in pass1]
+
+
+def export_decoded_jsonl(path, out_stream):
+    pairs = _load_records_and_details(path, decode_details=True)
+    written = 0
+    for record, detail in pairs:
+        out = dict(record)
+        for stale in ('inferred_name', 'inference_seq', 'inference_delay_ms', 'paired_plain_nas'):
+            out.pop(stale, None)
+        raw_name = record.get('name')
+        if detail.get('name'):
+            if raw_name and detail['name'] != raw_name:
+                out['raw_name'] = raw_name
+            out['name'] = detail['name']
+        if detail.get('direction'):
+            out['direction'] = detail['direction']
+        out['decoded'] = bool(detail.get('decoded'))
+        for field in (
+            'asn1_type', 'decoder_class', 'nas_encrypted', 'nas_decrypted',
+            'cipher_alg', 'inferred_name', 'inference_seq', 'inference_delay_ms',
+            'psi', 'pti', 'cause_code', 'cause_text', 'rrc_prefix_type',
+            'embedded_nas', 'security_header_type', 'security_header_label',
+        ):
+            if field in detail and detail[field] is not None:
+                out[field] = detail[field]
+        out_stream.write(json.dumps(out, ensure_ascii=False) + '\n')
+        written += 1
+    out_stream.flush()
+    return written
+
+
+def _build_exported_pdu_frame(record):
+    if record.get('diag_observed') is True:
+        return None
+    hex_str = record.get('payload_hex') or ''
+    if not hex_str:
+        return None
+    dissector = _pcap_dissector_name(record)
+    if not dissector:
+        return None
+    try:
+        payload = bytes.fromhex(hex_str)
+    except ValueError:
+        return None
+    if not payload:
+        return None
+    dis_bytes = dissector.encode('ascii')
+    # Wireshark EXPORTED_PDU tags are big-endian and 32-bit aligned:
+    # 0x000C = EXP_PDU_TAG_DISSECTOR_NAME (4-byte NUL padded), 0x0023 = EXP_PDU_TAG_P2P_DIRECTION
+    dis_padded = dis_bytes + (b'\x00' * ((-len(dis_bytes)) % 4))
+    tlvs = [struct.pack('>HH', 0x000C, len(dis_padded)) + dis_padded]
+    direction = inferred_nas_direction(record) or record.get('direction')
+    if direction not in ('uplink', 'downlink') and dissector.startswith(('nr-rrc.sib', 'nr-rrc.bcch', 'lte-rrc.bcch')):
+        direction = 'downlink'
+    if direction == 'uplink':
+        tlvs.append(struct.pack('>HHI', 0x0023, 4, 0))
+    elif direction == 'downlink':
+        tlvs.append(struct.pack('>HHI', 0x0023, 4, 1))
+    tlvs.append(struct.pack('>HH', 0x0000, 0))
+    return b''.join(tlvs) + payload
+
+
+def export_pcap(path, out_bin_stream):
+    # Global PCAP header (LE): magic 0xA1B2C3D4, v2.4, snaplen 65535, LINKTYPE_WIRESHARK_UPPER_PDU (252)
+    out_bin_stream.write(struct.pack('<IHHiIII', 0xA1B2C3D4, 2, 4, 0, 0, 65535, 252))
+    if not os.path.exists(path):
+        out_bin_stream.flush()
+        return 0
+    written = 0
+    with open(path, 'r', encoding='utf-8', errors='replace') as handle:
+        for line in handle:
+            if not line.endswith('\n'):
+                continue
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                record = json.loads(stripped)
+            except Exception:
+                continue
+            if not isinstance(record, dict):
+                continue
+            frame = _build_exported_pdu_frame(record)
+            if not frame:
+                continue
+            ts_ms = int(record.get('ts_ms') or 0)
+            if ts_ms < 0:
+                ts_ms = 0
+            ts_sec = ts_ms // 1000
+            ts_usec = (ts_ms % 1000) * 1000
+            out_bin_stream.write(struct.pack('<IIII', ts_sec, ts_usec, len(frame), len(frame)))
+            out_bin_stream.write(frame)
+            written += 1
+    out_bin_stream.flush()
+    return written
+
+
+def _pcapng_opt(code, raw_bytes):
+    pad = b'\x00' * ((-len(raw_bytes)) % 4)
+    return struct.pack('<HH', code, len(raw_bytes)) + raw_bytes + pad
+
+
+def _pcapng_block(block_type, body):
+    total = 12 + len(body)
+    return struct.pack('<II', block_type, total) + body + struct.pack('<I', total)
+
+
+def _format_pcapng_comment(record, detail):
+    det = detail or {}
+    parts = []
+    if record.get('seq') is not None:
+        parts.append('#%s' % record['seq'])
+    rat = record.get('rat') or ''
+    layer = record.get('layer') or ''
+    chan = record.get('channel') or ''
+    if rat or chan:
+        parts.append(('%s %s/%s' % (rat, layer, chan)).strip())
+    radio = []
+    if record.get('pci'):
+        radio.append('PCI=%s' % record['pci'])
+    if record.get('arfcn'):
+        radio.append('ARFCN=%s' % record['arfcn'])
+    if radio:
+        parts.append(' '.join(radio))
+    name = det.get('name') or record.get('name')
+    if name:
+        parts.append(str(name))
+    if det.get('security_header_label'):
+        parts.append(str(det['security_header_label']))
+    if det.get('inferred_name'):
+        parts.append(str(det['inferred_name']))
+    if det.get('cause_code') is not None:
+        ctext = det.get('cause_text') or ''
+        parts.append(('cause=#%s %s' % (det['cause_code'], ctext)).strip())
+    return ' | '.join(parts)
+
+
+def export_pcapng(path, out_bin_stream):
+    shb_opts = _pcapng_opt(4, b'ZTE U60 Pro 3GPP Signaling') + struct.pack('<HH', 0, 0)
+    shb_body = struct.pack('<IHHq', 0x1A2B3C4D, 1, 0, -1) + shb_opts
+    out_bin_stream.write(_pcapng_block(0x0A0D0D0A, shb_body))
+
+    idb_opts = (
+        _pcapng_opt(2, b'u60-3gpp-ota')
+        + _pcapng_opt(9, b'\x06')
+        + struct.pack('<HH', 0, 0)
+    )
+    idb_body = struct.pack('<HHI', 252, 0, 65535) + idb_opts
+    out_bin_stream.write(_pcapng_block(0x00000001, idb_body))
+
+    if not os.path.exists(path):
+        out_bin_stream.flush()
+        return 0
+    try:
+        pairs = _load_records_and_details(path, decode_details=True)
+    except Exception:
+        pairs = _load_records_and_details(path, decode_details=False)
+    written = 0
+    for record, detail in pairs:
+        frame = _build_exported_pdu_frame(record)
+        if not frame:
+            continue
+        ts_ms = int(record.get('ts_ms') or 0)
+        if ts_ms < 0:
+            ts_ms = 0
+        ts_us = ts_ms * 1000
+        ts_high = (ts_us >> 32) & 0xFFFFFFFF
+        ts_low = ts_us & 0xFFFFFFFF
+        pkt_pad = b'\x00' * ((-len(frame)) % 4)
+        comment = _format_pcapng_comment(record, detail)
+        opts = (_pcapng_opt(1, comment.encode('utf-8')) + struct.pack('<HH', 0, 0)) if comment else b''
+        epb_body = struct.pack('<IIIII', 0, ts_high, ts_low, len(frame), len(frame)) + frame + pkt_pad + opts
+        out_bin_stream.write(_pcapng_block(0x00000006, epb_body))
+        written += 1
+    out_bin_stream.flush()
+    return written
+
+
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--worker":
         return worker_main()
     if len(sys.argv) == 2 and sys.argv[1] == '--client':
         return client_main()
+    if len(sys.argv) == 3 and sys.argv[1] == '--export-jsonl':
+        export_decoded_jsonl(sys.argv[2], sys.stdout)
+        return 0
+    if len(sys.argv) == 3 and sys.argv[1] == '--export-pcap':
+        export_pcap(sys.argv[2], sys.stdout.buffer)
+        return 0
+    if len(sys.argv) == 3 and sys.argv[1] == '--export-pcap-b64':
+        buf = io.BytesIO()
+        export_pcap(sys.argv[2], buf)
+        sys.stdout.write(base64.b64encode(buf.getvalue()).decode('ascii') + '\n')
+        sys.stdout.flush()
+        return 0
+    if len(sys.argv) == 3 and sys.argv[1] == '--export-pcapng':
+        export_pcapng(sys.argv[2], sys.stdout.buffer)
+        return 0
+    if len(sys.argv) == 3 and sys.argv[1] == '--export-pcapng-b64':
+        buf = io.BytesIO()
+        export_pcapng(sys.argv[2], buf)
+        sys.stdout.write(base64.b64encode(buf.getvalue()).decode('ascii') + '\n')
+        sys.stdout.flush()
+        return 0
     if len(sys.argv) != 3:
-        print(json.dumps({'ok': False, 'error': 'usage: u60-signaling-decode.py JSONL SEQ | --worker | --client'}))
+        print(json.dumps({'ok': False, 'error': 'usage: u60-signaling-decode.py JSONL SEQ | --export-jsonl JSONL | --export-pcap JSONL | --export-pcap-b64 JSONL | --export-pcapng JSONL | --export-pcapng-b64 JSONL | --worker | --client'}))
         return 2
     try:
         sequence = int(sys.argv[2], 10)
