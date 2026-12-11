@@ -3727,6 +3727,7 @@ static const char *sig_nr_channel(uint32_t ver, uint32_t pdu) {
     if ((ver == 0x1a || ver == 0x1c) && pdu == 12) return "RRC_RECONF_COMPLETE";
     if (!modern && pdu == 9) return "RRC_RECONF";
     if (!modern && pdu == 10) return "RRC_RECONF_COMPLETE";
+    if ((ver == 0x1a || ver == 0x1c) && pdu == 22) return "SIB5";
     if (pdu == 36) return "RADIO_BEARER_CONFIG";
     return NULL;
 }
@@ -3783,6 +3784,15 @@ static const char *sig_rrc_name(const char *rat, const char *channel) {
     if (strcmp(channel, "RRC_RECONF") == 0) return "rrcReconfiguration";
     if (strcmp(channel, "RRC_RECONF_COMPLETE") == 0) return "rrcReconfigurationComplete";
     if (strcmp(channel, "RADIO_BEARER_CONFIG") == 0) return "nr-RadioBearerConfig";
+    if (strcmp(channel, "SIB1") == 0) return "sib1";
+    if (strcmp(channel, "SIB2") == 0) return "sib2";
+    if (strcmp(channel, "SIB3") == 0) return "sib3";
+    if (strcmp(channel, "SIB4") == 0) return "sib4";
+    if (strcmp(channel, "SIB5") == 0) return "sib5";
+    if (strcmp(channel, "SIB6") == 0) return "sib6";
+    if (strcmp(channel, "SIB7") == 0) return "sib7";
+    if (strcmp(channel, "SIB8") == 0) return "sib8";
+    if (strcmp(channel, "SIB9") == 0) return "sib9";
     return channel;
 }
 
@@ -4184,12 +4194,23 @@ static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_l
     }
     if (strcmp(src->layer, "5GMM") == 0) {
         if (p->payload_len < 2 || p->payload[0] != 0x7e) return;
-        if ((p->payload[1] & 0x0f) != 0) {
+        uint8_t sht = p->payload[1] & 0x0f;
+        const uint8_t *inner = p->payload;
+        size_t inner_len = p->payload_len;
+        if (sht == 1 || sht == 3) {
+            if (p->payload_len >= 10 && p->payload[7] == 0x7e && (p->payload[8] & 0x0f) == 0) {
+                inner = p->payload + 7;
+                inner_len = p->payload_len - 7;
+            } else {
+                p->name = "Security protected 5GS NAS message";
+                return;
+            }
+        } else if (sht != 0) {
             p->name = "Security protected 5GS NAS message";
             return;
         }
-        if (p->payload_len < 3) return;
-        uint8_t mt = p->payload[2];
+        if (inner_len < 3) return;
+        uint8_t mt = inner[2];
         p->pdu_id = mt;
         switch (mt) {
             case 0x41: p->name = "Registration request"; break;
@@ -4221,28 +4242,63 @@ static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_l
             case 0x66: p->name = "Notification response"; break;
             case 0x67: p->name = "UL NAS transport"; break;
             case 0x68: p->name = "DL NAS transport"; break;
+            case 0x69: p->name = "Network slice-specific authentication command"; break;
+            case 0x6a: p->name = "Network slice-specific authentication complete"; break;
+            case 0x6b: p->name = "Network slice-specific authentication result"; break;
             default: p->name = "5GMM message"; break;
         }
     } else if (strcmp(src->layer, "EMM") == 0) {
         if (p->payload_len < 1 || (p->payload[0] & 0x0f) != 7) return;
-        if ((p->payload[0] >> 4) == 12) {
+        uint8_t sht = p->payload[0] >> 4;
+        if (sht == 12) {
             if (p->payload_len >= 4) p->name = "Service request";
             return;
         }
-        if ((p->payload[0] >> 4) != 0) {
+        const uint8_t *inner = p->payload;
+        size_t inner_len = p->payload_len;
+        if (sht == 1 || sht == 3) {
+            if (p->payload_len >= 8 && (p->payload[6] & 0x0f) == 7 && (p->payload[6] >> 4) == 0) {
+                inner = p->payload + 6;
+                inner_len = p->payload_len - 6;
+            } else {
+                p->name = "Security protected EMM NAS message";
+                return;
+            }
+        } else if (sht != 0) {
             p->name = "Security protected EMM NAS message";
             return;
         }
-        if (p->payload_len < 2) return;
-        p->pdu_id = p->payload[1];
+        if (inner_len < 2) return;
+        p->pdu_id = inner[1];
         switch (p->pdu_id) {
             case 0x41: p->name = "Attach request"; break;
             case 0x42: p->name = "Attach accept"; break;
             case 0x43: p->name = "Attach complete"; break;
+            case 0x44: p->name = "Attach reject"; break;
             case 0x45: p->name = "Detach request"; break;
+            case 0x46: p->name = "Detach accept"; break;
             case 0x48: p->name = "Tracking area update request"; break;
             case 0x49: p->name = "Tracking area update accept"; break;
+            case 0x4a: p->name = "Tracking area update complete"; break;
+            case 0x4b: p->name = "Tracking area update reject"; break;
             case 0x4c: p->name = "Extended service request"; break;
+            case 0x4e: p->name = "Service reject"; break;
+            case 0x50: p->name = "GUTI reallocation command"; break;
+            case 0x51: p->name = "GUTI reallocation complete"; break;
+            case 0x52: p->name = "Authentication request"; break;
+            case 0x53: p->name = "Authentication response"; break;
+            case 0x54: p->name = "Authentication reject"; break;
+            case 0x55: p->name = "Identity request"; break;
+            case 0x56: p->name = "Identity response"; break;
+            case 0x5c: p->name = "Authentication failure"; break;
+            case 0x5d: p->name = "Security mode command"; break;
+            case 0x5e: p->name = "Security mode complete"; break;
+            case 0x5f: p->name = "Security mode reject"; break;
+            case 0x60: p->name = "EMM status"; break;
+            case 0x61: p->name = "EMM information"; break;
+            case 0x62: p->name = "Downlink NAS transport"; break;
+            case 0x63: p->name = "Uplink NAS transport"; break;
+            case 0x64: p->name = "CS service notification"; break;
             default: p->name = "EMM message"; break;
         }
     } else {
@@ -4251,7 +4307,26 @@ static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_l
         switch (p->pdu_id) {
             case 0xc1: p->name = "Activate default EPS bearer context request"; break;
             case 0xc2: p->name = "Activate default EPS bearer context accept"; break;
+            case 0xc3: p->name = "Activate default EPS bearer context reject"; break;
+            case 0xc5: p->name = "Activate dedicated EPS bearer context request"; break;
+            case 0xc6: p->name = "Activate dedicated EPS bearer context accept"; break;
+            case 0xc7: p->name = "Activate dedicated EPS bearer context reject"; break;
+            case 0xc9: p->name = "Modify EPS bearer context request"; break;
+            case 0xca: p->name = "Modify EPS bearer context accept"; break;
+            case 0xcb: p->name = "Modify EPS bearer context reject"; break;
+            case 0xcd: p->name = "Deactivate EPS bearer context request"; break;
+            case 0xce: p->name = "Deactivate EPS bearer context accept"; break;
             case 0xd0: p->name = "PDN connectivity request"; break;
+            case 0xd1: p->name = "PDN connectivity reject"; break;
+            case 0xd2: p->name = "PDN disconnect request"; break;
+            case 0xd3: p->name = "PDN disconnect reject"; break;
+            case 0xd4: p->name = "Bearer resource allocation request"; break;
+            case 0xd5: p->name = "Bearer resource allocation reject"; break;
+            case 0xd6: p->name = "Bearer resource modification request"; break;
+            case 0xd7: p->name = "Bearer resource modification reject"; break;
+            case 0xd9: p->name = "ESM information request"; break;
+            case 0xda: p->name = "ESM information response"; break;
+            case 0xe8: p->name = "ESM status"; break;
             default: p->name = "ESM message"; break;
         }
     }
@@ -4262,6 +4337,7 @@ static void sig_parse_nas(const SigSource *src, const uint8_t *raw, size_t raw_l
 #endif
 typedef struct {
     char id[65];
+    const char *capture_mode;
     bool ready, failed;
     unsigned long long output_bytes;
     unsigned count, max_records, diag_observed, diag_queue_dropped;
@@ -4335,8 +4411,10 @@ static bool sig_write_status(const SigCapture *cap, const char *path, bool runni
     if (elapsed < 0) elapsed = 0;
     long remaining = duration > 0 ? (long)duration - elapsed : 0;
     if (remaining < 0) remaining = 0;
-    fprintf(fp, "{\"capture_id\":\"%s\",\"capture_ready\":%s,\"output_bytes\":%llu,",
-            cap->id, cap->ready && running ? "true" : "false", cap->output_bytes);
+    fprintf(fp, "{\"capture_id\":\"%s\",\"capture_mode\":", cap->id);
+    sig_json_escape_str(fp, cap->capture_mode ? cap->capture_mode : "all");
+    fprintf(fp, ",\"capture_ready\":%s,\"output_bytes\":%llu,",
+            cap->ready && running ? "true" : "false", cap->output_bytes);
     fprintf(fp, "\"ok\":%s,\"running\":%s,\"pid\":%d,\"started_ts\":%lld,"
                 "\"updated_ts\":%lld,\"duration_sec\":%d,\"remaining_sec\":%ld,"
                 "\"count\":%u,\"fragments\":%u,\"errors\":%u,\"truncated_errors\":%u,\"raw_bytes\":%llu,\"reason\":",
@@ -4685,8 +4763,18 @@ done:
 
 #endif /* SIG_ENABLE_DIAG_AUX */
 
-static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
-                                int duration_sec, int max_records, const char *capture_id) {
+static bool sig_source_enabled(const SigSource *src, bool want_nr, bool want_lte,
+                               bool want_nas, bool want_rrc) {
+    bool is_nr = strcmp(src->rat, "NR") == 0;
+    bool is_rrc = strcmp(src->layer, "RRC") == 0;
+    if ((is_nr && !want_nr) || (!is_nr && !want_lte)) return false;
+    if ((is_rrc && !want_rrc) || (!is_rrc && !want_nas)) return false;
+    return true;
+}
+
+static int cmd_stream_signaling_mode(const char *out_jsonl, const char *status_json,
+                                     int duration_sec, int max_records,
+                                     const char *capture_id, const char *explicit_mode) {
     SigCapture cap = {0};
     if (capture_id) {
         size_t n = strlen(capture_id);
@@ -4697,6 +4785,25 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
         snprintf(cap.id, sizeof(cap.id), "%lld-%d-%llu", (long long)time(NULL),
                  (int)getpid(), (unsigned long long)monotonic_ms());
     }
+    const char *mode = explicit_mode;
+    if (!mode || !*mode) mode = getenv("U60_SIGNALING_MODE");
+    if (!mode || !*mode) mode = "all";
+    bool want_nr = true, want_lte = true, want_nas = true, want_rrc = true;
+    if (strcmp(mode, "all") == 0) {
+        /* all RATs and layers */
+    } else if (strcmp(mode, "nas") == 0) {
+        want_rrc = false;
+    } else if (strcmp(mode, "rrc") == 0) {
+        want_nas = false;
+    } else if (strcmp(mode, "nr") == 0) {
+        want_lte = false;
+    } else if (strcmp(mode, "lte") == 0) {
+        want_nr = false;
+    } else {
+        printf("{\"ok\":false,\"error\":\"invalid_capture_mode\"}\n");
+        return 1;
+    }
+    cap.capture_mode = mode;
     signal(SIGHUP, SIG_IGN);
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, on_sig);
@@ -4770,9 +4877,15 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
     uint16_t arm_ids[16];
     size_t arm_count = 0;
     for (size_t i = 0; i < nsrc; i++) {
+        if (!sig_source_enabled(&sources[i], want_nr, want_lte, want_nas, want_rrc)) continue;
         bool seen = false;
         for (size_t j = 0; j < arm_count; j++) if (arm_ids[j] == sources[i].log_id) seen = true;
         if (!seen && arm_count < sizeof(arm_ids) / sizeof(arm_ids[0])) arm_ids[arm_count++] = sources[i].log_id;
+    }
+    if (arm_count == 0) {
+        close(lock_fd);
+        printf("{\"ok\":false,\"error\":\"invalid_capture_mode\"}\n");
+        return 1;
     }
 
     QmiContext qmi = {0};
@@ -4852,7 +4965,7 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
     unsigned long long raw_bytes = 0;
     const char *reason = "completed";
     uint64_t started_mono = monotonic_ms();
-    uint64_t last_status = 0, last_rearm = started_mono;
+    uint64_t last_status = 0, last_rearm = started_mono, last_ambr_poll = 0, last_fresh_mono = 0;
     cap.ready = true;
     if (!sig_write_status(&cap, status_json, true, started, duration_sec, cap.count, fragments, errors, truncated_errors, raw_bytes, "running")) {
         reason = "status_write_failed";
@@ -4884,7 +4997,8 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
                 break;
             }
         }
-        if (now_mono - last_rearm >= 5000ULL) {
+        if (now_mono - last_rearm >= 5000ULL &&
+            (last_fresh_mono == 0 || now_mono - last_fresh_mono >= 2000ULL)) {
             if (zte_arm_zlog_ids_cli(qmi.client, qmi.send, arm_ids, arm_count) != 0) errors++;
             last_rearm = now_mono;
         }
@@ -4894,9 +5008,28 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
             break;
 #endif
         bool fresh = false;
-        for (size_t i = 0; i < nqueries && !g_stop; i++) {
+        bool had_err = false;
+        struct timespec loop_t0;
+        clock_gettime(CLOCK_MONOTONIC, &loop_t0);
+        struct { uint16_t id; uint8_t type; } loop_queries[5];
+        size_t nloop = 0;
+        loop_queries[nloop].id = want_nas ? (want_nr ? 0xB80B : 0xB0ED) : (want_nr ? 0xB821 : 0xB0C0);
+        loop_queries[nloop].type = 0;
+        nloop++;
+        uint64_t ambr_interval = want_rrc ? 25ULL : 10ULL;
+        if (want_nas && (now_mono - last_ambr_poll >= ambr_interval)) {
+            last_ambr_poll = now_mono;
+            if (want_nr) {
+                loop_queries[nloop].id = 0xB800; loop_queries[nloop].type = 1; nloop++;
+                loop_queries[nloop].id = 0xB800; loop_queries[nloop].type = 2; nloop++;
+            }
+            if (want_lte) {
+                loop_queries[nloop].id = 0xB0E2; loop_queries[nloop].type = 5; nloop++;
+            }
+        }
+        for (size_t i = 0; i < nloop && !g_stop; i++) {
             uint8_t resp[0x40c];
-            int fetched = sig_fetch_zlog(qmi.client, qmi.send, poll_queries[i].id, poll_queries[i].type, resp);
+            int fetched = sig_fetch_zlog(qmi.client, qmi.send, loop_queries[i].id, loop_queries[i].type, resp);
             uint64_t recv_mono_ms = monotonic_ms();
             if (fetched == -2) {
                 uint16_t id = sig_le16(resp + 10), length = sig_le16(resp + 8);
@@ -4918,13 +5051,13 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
                 }
                 continue;
             }
-            if (fetched < 0) { errors++; continue; }
+            if (fetched < 0) { errors++; had_err = true; continue; }
             if (fetched < 12) continue;
             size_t rlen = (size_t)fetched;
             const uint8_t *raw = resp + 8;
             uint16_t actual_id = sig_le16(raw + 2);
-            SigSource *src = sig_actual_source(sources, nsrc, actual_id, poll_queries[i].type);
-            if (!src) continue;
+            SigSource *src = sig_actual_source(sources, nsrc, actual_id, loop_queries[i].type);
+            if (!src || !sig_source_enabled(src, want_nr, want_lte, want_nas, want_rrc)) continue;
             if (src->last_len == rlen && memcmp(src->last_data, raw, rlen) == 0) continue;
             sig_prime_source(src, raw, rlen);
 
@@ -4988,7 +5121,21 @@ static int cmd_stream_signaling(const char *out_jsonl, const char *status_json,
             }
             last_status = monotonic_ms();
         }
-        if (!g_stop) usleep(fresh ? 5000 : 40000);
+        if (fresh) last_fresh_mono = monotonic_ms();
+        if (!g_stop && !fresh) {
+            if (had_err) {
+                /* Avoid spinning error counters while modem is temporarily offline (e.g. AT+CFUN=0). */
+                usleep(2000);
+            } else {
+                struct timespec loop_t1;
+                clock_gettime(CLOCK_MONOTONIC, &loop_t1);
+                long long elapsed_us = (long long)(loop_t1.tv_sec - loop_t0.tv_sec) * 1000000LL
+                                     + (long long)(loop_t1.tv_nsec - loop_t0.tv_nsec) / 1000LL;
+                /* Real QRTR IPC takes >=250us so delay stays 0us on hardware; guard prevents spin in synthetic host tests. */
+                if (elapsed_us >= 0 && elapsed_us < 50)
+                    usleep(200);
+            }
+        }
     }
     if (g_stop && strcmp(reason, "completed") == 0) reason = "stopped";
 #ifdef SIG_ENABLE_DIAG_AUX
@@ -5304,7 +5451,9 @@ int main(int argc, char **argv) {
     } else if (strcmp(cmd, "stream-neighbors") == 0 && argc >= 5) {
         return cmd_stream_neighbors(argv[2], argv[3], atoi(argv[4]));
     } else if (strcmp(cmd, "stream-signaling") == 0 && argc >= 6) {
-        return cmd_stream_signaling(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]), argc >= 7 ? argv[6] : NULL);
+        const char *cap_id = (argc >= 7 && strcmp(argv[6], "-") != 0) ? argv[6] : NULL;
+        const char *cap_mode = (argc >= 8) ? argv[7] : NULL;
+        return cmd_stream_signaling_mode(argv[2], argv[3], atoi(argv[4]), atoi(argv[5]), cap_id, cap_mode);
     } else if (strcmp(cmd, "nfc-set") == 0 && argc >= 3) {
         bool en = (strcmp(argv[2], "1") == 0 || strcmp(argv[2], "true") == 0);
         const char *ssid = (argc >= 4) ? argv[3] : "ZTE_U60Pro";
