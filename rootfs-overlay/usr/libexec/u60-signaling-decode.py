@@ -480,6 +480,178 @@ _TRUNCATED_RRC_C1 = {
 }
 
 
+def _extract_nr_ue_cap_container(payload):
+    """Extract the inner capability container from a truncated NR ueCapabilityInformation PDU."""
+    if len(payload) < 8:
+        return None
+    try:
+        from pycrate_core.charpy import Charpy
+    except ImportError:
+        return None
+    definitions = decoder_module("NR_RRC", "pycrate_asn1dir.RRCNR").NR_RRC_Definitions
+    ch = Charpy(payload)
+    if ch.get_uint(1) != 0 or ch.get_uint(4) != 9:
+        return None
+    tx_id = ch.get_uint(2)
+    if ch.get_uint(1) != 0:
+        return None
+    ies_cls = definitions.UECapabilityInformation_IEs
+    if getattr(ies_cls, "_ext", None) is not None and ch.get_uint(1) != 0:
+        return None
+    root_opt = list(getattr(ies_cls, "_root_opt", ()) or ())
+    if root_opt:
+        opt_bits = ch.get_uint(len(root_opt))
+        if "ue-CapabilityRAT-ContainerList" in root_opt:
+            has_bit = 1 << (len(root_opt) - 1 - root_opt.index("ue-CapabilityRAT-ContainerList"))
+            if not (opt_bits & has_bit):
+                return None
+    lst_cls = ies_cls._cont["ue-CapabilityRAT-ContainerList"]
+    sz_const = getattr(lst_cls, "_const_sz", None)
+    sz_lb = getattr(sz_const, "lb", None)
+    sz_ub = getattr(sz_const, "ub", None)
+    if sz_lb is None or sz_ub is None:
+        sz_lb, sz_ub = 0, 8
+    sz_bits = max(1, (int(sz_ub) - int(sz_lb)).bit_length())
+    list_len = int(sz_lb) + ch.get_uint(sz_bits)
+    if list_len < 1:
+        return None
+    rat_cls = definitions.UE_CapabilityRAT_Container
+    if getattr(rat_cls, "_ext", None) is not None and ch.get_uint(1) != 0:
+        return None
+    rat_opt = list(getattr(rat_cls, "_root_opt", ()) or ())
+    if rat_opt:
+        ch.get_uint(len(rat_opt))
+    rat_elem = rat_cls._cont["rat-Type"]
+    rat_elem._from_per(ch)
+    rat_type = str(rat_elem())
+    b0 = ch.get_uint(8)
+    if b0 < 0x80:
+        decl_len = b0
+    elif (b0 & 0xC0) == 0x80:
+        decl_len = ((b0 & 0x3F) << 8) | ch.get_uint(8)
+    else:
+        return None
+    rem_bytes = ch.len_bit() // 8
+    if rem_bytes <= 0:
+        return None
+    return tx_id, rat_type, decl_len, ch.get_bytes(rem_bytes * 8)
+
+
+def _decode_partial_nr_ue_cap(payload, declared_payload_len=None):
+    """Best-effort UPER decode of the captured prefix of NR UE-NR-Capability."""
+    extracted = _extract_nr_ue_cap_container(payload)
+    if not extracted:
+        return None
+    tx_id, rat_type, decl_container_len, inner_bytes = extracted
+    if rat_type != "nr" or len(inner_bytes) < 4:
+        return None
+    try:
+        from pycrate_core.charpy import Charpy
+    except ImportError:
+        return None
+    definitions = decoder_module("NR_RRC", "pycrate_asn1dir.RRCNR").NR_RRC_Definitions
+    cap_cls = definitions.UE_NR_Capability
+    ch = Charpy(inner_bytes)
+    if getattr(cap_cls, "_ext", None) is not None:
+        ch.get_uint(1)
+    root_opt = list(getattr(cap_cls, "_root_opt", ()) or ())
+    opt_bits = ch.get_uint(len(root_opt)) if root_opt else 0
+    opt_map = {
+        name: bool((opt_bits >> (len(root_opt) - 1 - idx)) & 1)
+        for idx, name in enumerate(root_opt)
+    }
+
+    decoded_cap = {}
+    decoded_fields = []
+    stopped_at = None
+    ue_nr_release = None
+    ue_nr_bands = []
+
+    for name in cap_cls._root:
+        if name in opt_map and not opt_map[name]:
+            continue
+        elem = cap_cls._cont[name]
+        start_cur = ch._cur
+        try:
+            elem._from_per(ch)
+            val = json_value(elem())
+            decoded_cap[name] = val
+            decoded_fields.append(name)
+            if name == "accessStratumRelease":
+                ue_nr_release = str(val)
+        except Exception:
+            stopped_at = name
+            if name == "rf-Parameters":
+                try:
+                    ch_rf = Charpy(inner_bytes)
+                    ch_rf._cur = start_cur
+                    if getattr(elem, "_ext", None) is not None:
+                        ch_rf.get_uint(1)
+                    rf_opt = list(getattr(elem, "_root_opt", ()) or ())
+                    if rf_opt:
+                        ch_rf.get_uint(len(rf_opt))
+                    n_bands = ch_rf.get_uint(10) + 1
+                    band_elem = elem._cont["supportedBandListNR"]._cont
+                    bands_decoded = []
+                    for _ in range(n_bands):
+                        try:
+                            band_elem._from_per(ch_rf)
+                            bv = json_value(band_elem())
+                            bands_decoded.append(bv)
+                            if isinstance(bv, dict) and isinstance(bv.get("bandNR"), int):
+                                ue_nr_bands.append(bv["bandNR"])
+                        except Exception:
+                            break
+                    if bands_decoded:
+                        decoded_cap["rf-Parameters"] = {
+                            "_partial": True,
+                            "declaredBandCount": n_bands,
+                            "decodedBandCount": len(bands_decoded),
+                            "supportedBandListNR": bands_decoded,
+                        }
+                except Exception:
+                    pass
+            break
+
+    if not decoded_cap:
+        return None
+
+    value = {
+        "rrc-TransactionIdentifier": tx_id,
+        "rat-Type": rat_type,
+        "declared_container_len": decl_container_len,
+        "captured_container_len": len(inner_bytes),
+        "decoded_root_fields": decoded_fields,
+        "stopped_at_field": stopped_at,
+        "ue-NR-Capability": decoded_cap,
+    }
+    lines = [
+        "### UE-NR-Capability（基于已捕获前 %d / %d B 载荷局部解码） ###" % (len(inner_bytes), decl_container_len),
+        "  rrc-TransactionIdentifier: %d" % tx_id,
+        "  rat-Type: %s" % rat_type,
+    ]
+    if ue_nr_release:
+        lines.append("  accessStratumRelease: %s" % ue_nr_release)
+    lines.append("  已完整解码根字段: %s" % (", ".join(decoded_fields) or "--"))
+    if ue_nr_bands:
+        lines.append("  已解码支持 NR 频段 (%d): %s" % (
+            len(ue_nr_bands), ", ".join("n%d" % b for b in ue_nr_bands)))
+    if stopped_at:
+        lines.append("  后续字段于 %s 处因基带 %d B 截断中止（总声明 %s B）" % (
+            stopped_at, len(payload), declared_payload_len if declared_payload_len is not None else decl_container_len))
+
+    out = {
+        "partial_decoded": True,
+        "value": value,
+        "text": "\n".join(lines),
+    }
+    if ue_nr_release:
+        out["ue_nr_release"] = ue_nr_release
+    if ue_nr_bands:
+        out["ue_nr_bands"] = ue_nr_bands
+    return out
+
+
 def decode_rrc(record):
     if record.get("truncated"):
         result = {"decoded": False, "reason": "truncated_rrc", "name": "RRC OTA (truncated)",
@@ -500,6 +672,22 @@ def decode_rrc(record):
                            if ptype == "ueCapabilityInformation"
                            else "已从 RRC 消息选择位识别类型，完整字段仍待完整载荷。")
                     result.update(name="%s (truncated)" % ptype, rrc_prefix_type=ptype, message=msg)
+                    if record.get("rat") == "NR" and ptype == "ueCapabilityInformation":
+                        try:
+                            full_prefix = bytes.fromhex(record.get("payload_hex", ""))
+                            partial = _decode_partial_nr_ue_cap(
+                                full_prefix, declared_payload_len=record.get("declared_payload_len"))
+                        except Exception:
+                            partial = None
+                        if partial:
+                            result.update(partial)
+                            band_str = ", ".join("n%d" % b for b in partial.get("ue_nr_bands", []))
+                            rel = partial.get("ue_nr_release") or "--"
+                            decl = record.get("declared_payload_len") or "?"
+                            result["message"] = (
+                                "已基于前 %d / %s B 截断载荷局部解码 UE-NR-Capability（%s%s）；末尾字段受基带 969 B 上限截断。"
+                                % (len(full_prefix), decl, rel, ("，已解出 NR 频段: " + band_str) if band_str else "")
+                            )
         return result
     rat = record.get("rat")
     channel = record.get("channel")
@@ -1122,7 +1310,7 @@ def update_worker_state(**changes):
 
 def detail_cache_key(record):
     parts = [
-        10,
+        11,
         record.get("direction"),
         record.get("rat"),
         record.get("layer"),
@@ -1687,6 +1875,7 @@ def export_decoded_jsonl(path, out_stream):
             'cipher_alg', 'inferred_name', 'inference_seq', 'inference_delay_ms',
             'psi', 'pti', 'cause_code', 'cause_text', 'rrc_prefix_type',
             'embedded_nas', 'security_header_type', 'security_header_label',
+            'partial_decoded', 'ue_nr_release', 'ue_nr_bands',
         ):
             if field in detail and detail[field] is not None:
                 out[field] = detail[field]
@@ -1696,7 +1885,21 @@ def export_decoded_jsonl(path, out_stream):
     return written
 
 
-def _build_exported_pdu_frame(record):
+def _build_exported_pdu_tlvs(dissector, direction):
+    dis_bytes = dissector.encode('ascii')
+    # Wireshark EXPORTED_PDU tags are big-endian and 32-bit aligned:
+    # 0x000C = EXP_PDU_TAG_DISSECTOR_NAME (4-byte NUL padded), 0x0023 = EXP_PDU_TAG_P2P_DIRECTION
+    dis_padded = dis_bytes + (b'\x00' * ((-len(dis_bytes)) % 4))
+    tlvs = [struct.pack('>HH', 0x000C, len(dis_padded)) + dis_padded]
+    if direction == 'uplink':
+        tlvs.append(struct.pack('>HHI', 0x0023, 4, 0))
+    elif direction == 'downlink':
+        tlvs.append(struct.pack('>HHI', 0x0023, 4, 1))
+    tlvs.append(struct.pack('>HH', 0x0000, 0))
+    return b''.join(tlvs)
+
+
+def _build_exported_pdu_parts(record):
     if record.get('diag_observed') is True:
         return None
     hex_str = record.get('payload_hex') or ''
@@ -1711,20 +1914,19 @@ def _build_exported_pdu_frame(record):
         return None
     if not payload:
         return None
-    dis_bytes = dissector.encode('ascii')
-    # Wireshark EXPORTED_PDU tags are big-endian and 32-bit aligned:
-    # 0x000C = EXP_PDU_TAG_DISSECTOR_NAME (4-byte NUL padded), 0x0023 = EXP_PDU_TAG_P2P_DIRECTION
-    dis_padded = dis_bytes + (b'\x00' * ((-len(dis_bytes)) % 4))
-    tlvs = [struct.pack('>HH', 0x000C, len(dis_padded)) + dis_padded]
     direction = inferred_nas_direction(record) or record.get('direction')
     if direction not in ('uplink', 'downlink') and dissector.startswith(('nr-rrc.sib', 'nr-rrc.bcch', 'lte-rrc.bcch')):
         direction = 'downlink'
-    if direction == 'uplink':
-        tlvs.append(struct.pack('>HHI', 0x0023, 4, 0))
-    elif direction == 'downlink':
-        tlvs.append(struct.pack('>HHI', 0x0023, 4, 1))
-    tlvs.append(struct.pack('>HH', 0x0000, 0))
-    return b''.join(tlvs) + payload
+    tlvs = _build_exported_pdu_tlvs(dissector, direction)
+    return tlvs, payload, dissector, direction
+
+
+def _build_exported_pdu_frame(record):
+    parts = _build_exported_pdu_parts(record)
+    if not parts:
+        return None
+    tlvs, payload, _, _ = parts
+    return tlvs + payload
 
 
 def export_pcap(path, out_bin_stream):
@@ -1799,7 +2001,24 @@ def _format_pcapng_comment(record, detail):
     if det.get('cause_code') is not None:
         ctext = det.get('cause_text') or ''
         parts.append(('cause=#%s %s' % (det['cause_code'], ctext)).strip())
+    if record.get('truncated') and record.get('declared_payload_len'):
+        plen = len(record.get('payload_hex') or '') // 2
+        parts.append('截断 %d/%s B' % (plen, record['declared_payload_len']))
+        cap_bits = []
+        if det.get('ue_nr_release'):
+            cap_bits.append(str(det['ue_nr_release']))
+        if det.get('ue_nr_bands'):
+            cap_bits.append('NR频段:' + ','.join('n%d' % b for b in det['ue_nr_bands']))
+        if cap_bits:
+            parts.append(' '.join(cap_bits))
     return ' | '.join(parts)
+
+
+def _write_pcapng_epb(out_bin_stream, ts_high, ts_low, frame, orig_len, comment):
+    pkt_pad = b'\x00' * ((-len(frame)) % 4)
+    opts = (_pcapng_opt(1, comment.encode('utf-8')) + struct.pack('<HH', 0, 0)) if comment else b''
+    epb_body = struct.pack('<IIIII', 0, ts_high, ts_low, len(frame), orig_len) + frame + pkt_pad + opts
+    out_bin_stream.write(_pcapng_block(0x00000006, epb_body))
 
 
 def export_pcapng(path, out_bin_stream):
@@ -1824,21 +2043,46 @@ def export_pcapng(path, out_bin_stream):
         pairs = _load_records_and_details(path, decode_details=False)
     written = 0
     for record, detail in pairs:
-        frame = _build_exported_pdu_frame(record)
-        if not frame:
+        parts = _build_exported_pdu_parts(record)
+        if not parts:
             continue
+        tlvs, payload, _, _ = parts
+        frame = tlvs + payload
+        orig_len = len(frame)
+        decl_payload_len = record.get('declared_payload_len')
+        if record.get('truncated') and isinstance(decl_payload_len, int) and decl_payload_len > len(payload):
+            orig_len = len(tlvs) + decl_payload_len
         ts_ms = int(record.get('ts_ms') or 0)
         if ts_ms < 0:
             ts_ms = 0
         ts_us = ts_ms * 1000
         ts_high = (ts_us >> 32) & 0xFFFFFFFF
         ts_low = ts_us & 0xFFFFFFFF
-        pkt_pad = b'\x00' * ((-len(frame)) % 4)
         comment = _format_pcapng_comment(record, detail)
-        opts = (_pcapng_opt(1, comment.encode('utf-8')) + struct.pack('<HH', 0, 0)) if comment else b''
-        epb_body = struct.pack('<IIIII', 0, ts_high, ts_low, len(frame), len(frame)) + frame + pkt_pad + opts
-        out_bin_stream.write(_pcapng_block(0x00000006, epb_body))
+        _write_pcapng_epb(out_bin_stream, ts_high, ts_low, frame, orig_len, comment)
         written += 1
+
+        if record.get('truncated') and record.get('rat') == 'NR' and record.get('channel') == 'UL_DCCH':
+            try:
+                cap = _extract_nr_ue_cap_container(payload)
+            except Exception:
+                cap = None
+            if cap and cap[1] == 'nr' and len(cap[3]) >= 16:
+                _, _, decl_cap_len, inner_bytes = cap
+                cap_tlvs = _build_exported_pdu_tlvs('nr-rrc.ue_nr_cap', 'uplink')
+                cap_frame = cap_tlvs + inner_bytes
+                cap_orig_len = len(cap_tlvs) + max(len(inner_bytes), decl_cap_len)
+                det = detail or {}
+                cap_parts = ['#%s (内层前段能力)' % record.get('seq', '?'), 'NR RRC/UE-NR-Capability']
+                if record.get('pci'):
+                    cap_parts.append('PCI=%s ARFCN=%s' % (record['pci'], record.get('arfcn') or '--'))
+                if det.get('ue_nr_release'):
+                    cap_parts.append(str(det['ue_nr_release']))
+                if det.get('ue_nr_bands'):
+                    cap_parts.append('NR频段:' + ','.join('n%d' % b for b in det['ue_nr_bands']))
+                cap_parts.append('截断 %d/%d B' % (len(inner_bytes), max(len(inner_bytes), decl_cap_len)))
+                _write_pcapng_epb(out_bin_stream, ts_high, ts_low, cap_frame, cap_orig_len, ' | '.join(cap_parts))
+                written += 1
     out_bin_stream.flush()
     return written
 

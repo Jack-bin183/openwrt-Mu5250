@@ -973,6 +973,95 @@ class SignalingDecodeTest(unittest.TestCase):
             self.assertIn("SHT=4", comments[2])
             self.assertIn("PDU session establishment accept", comments[4])
 
+    def test_truncated_nr_ue_capability_partial_decode_and_pcapng(self):
+        cap_hex = (
+            "4a822351b86914e015fa09001c039e80d59200f16a0002c08a000008003a0102"
+            "418f4047b003c1326439f22d7a0abd825e819f604f81e3c471e479f63cfb024c"
+            "8f7e83bf60dfb048d8d3ec81f6093b069d835ec59f6127b0b458b5e47af10010"
+            "18093170099c3d20d400c48340008080260300c4702ea8d89bac1184341020e9"
+            "08c00a2d95454245af4157b04bc639f30c7942c0e071f004200000610180e0801"
+            "70015f001c0057c001c20801b2800028000000502a0f801ac1184341020f108c"
+            "0082d95454045af18e7cc33e50b0381c7c004200000610180e0804ffc000003f"
+            "f0000003801000a0541f013582308682041e21180105b2a8a808b5e31cf9867ca"
+            "1607038f8008400000c20301c1009fc0000007f0000000700200140a83e03eb04"
+            "610d04083c4230020b655150116bc639f30cf942c0e071f00108000018406038"
+            "2013f8000000fe0000000e00400281507c1bd608c21a08107884600416caa2a0"
+            "22d78c73e619f28581c0e3e0021000003080c0704027fc000001ff0000001c00"
+            "800502a0f805ac1184341020f108c0082d95454045af18e7cc33e50b0381c7c0"
+            "04200000610180e0804ffc000003ff0000003801000a0551b097582308682041"
+            "d21180145b2a8a848b5e82af60978c73e618f28581c0e3e008400000c20301c1"
+            "004e002b0003800ac0003801000a0551b133582308682041d21180145b2a8a84"
+            "8b5e82af60978c73e618f28581c0e3e008400000c20301c1002e002be003800a"
+            "f800384100365000050000000a0541f04f582308682041e21180105b2a8a808b"
+            "5e31cf9867ca1607038f8008400000c20301c1009fc0000007f0000000700200"
+            "140ea3614606b04610d04083a4230028b655150916bd055ec12f18e7cc31e50b"
+            "0381c7c01080000184060382005c0057c0070015f0007082006ca0000a000000"
+            "140aa36276b04610d04083a4230028b655150916bd055ec12f18e7cc31e50b03"
+            "81c7c01080000184060382005c0003c0070000f0007082006ca0000a00000014"
+            "0aa3613eb04610d04083a4230028b655150916bd055ec12f18e7cc31e50b0381"
+            "c7c01080000184060382005c0057c0070015f0007082006ca4000a4000001403"
+            "20038000000a940e0002002908122a1700000300807134000029cc24542e0000"
+            "060000c02000082048a85c00000c038181b00140409158b8000018070389a000"
+            "02ce6132a170000030000601c00041024542e00000606c0e2680000e3984ea85"
+            "c00000c000181b001384091587800001c4d0800247309d587800001c4d000022"
+            "7309f50b8000018000389a000000e6122a1700000389a00184d00039cc27542c"
+            "0001c04000e2680"
+        )
+        rec = dict(
+            seq=34, rat="NR", layer="RRC", direction="uplink", channel="UL_DCCH",
+            name="RRC OTA (truncated)", version=26, pdu_id=9, segment_id=0,
+            pci=660, arfcn=620640, ts_ms=1796956057299, truncated=True,
+            declared_payload_len=3403, payload_hex=cap_hex,
+        )
+        det = DECODER["decode_rrc"](rec)
+        self.assertFalse(det["decoded"])
+        self.assertEqual(det["reason"], "truncated_rrc")
+        self.assertEqual(det["rrc_prefix_type"], "ueCapabilityInformation")
+        self.assertTrue(det["partial_decoded"])
+        self.assertEqual(det["ue_nr_release"], "rel17")
+        self.assertEqual(det["ue_nr_bands"], [78, 1, 5, 8, 28, 3, 38, 77, 20, 41, 79, 40])
+        self.assertIn("phy-Parameters", det["value"]["ue-NR-Capability"])
+        self.assertIn("n78", det["text"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jsonl = Path(tmp, "trunc_cap.jsonl")
+            jsonl.write_text(json.dumps(rec) + "\n")
+            pbuf = io.BytesIO()
+            with patch.dict(DECODER["export_pcapng"].__globals__,
+                            CAPTURE_INDEX=DECODER["CaptureIndex"](),
+                            DETAIL_CACHE={}, DETAIL_CACHE_BYTES=0, NAME_CACHE={}):
+                cnt = DECODER["export_pcapng"](str(jsonl), pbuf)
+            self.assertEqual(cnt, 2)
+            pdata = pbuf.getvalue()
+            off, epbs = 0, []
+            while off < len(pdata):
+                btype, blen = struct.unpack_from("<II", pdata, off)
+                body = pdata[off + 8:off + blen - 4]
+                if btype == 0x00000006:
+                    _, _, _, cap_len, orig_len = struct.unpack_from("<IIIII", body, 0)
+                    frame = body[20:20 + cap_len]
+                    o = 20 + cap_len + ((-cap_len) % 4)
+                    cmt = ""
+                    while o + 4 <= len(body):
+                        oc, ol = struct.unpack_from("<HH", body, o)
+                        o += 4
+                        if oc == 0 and ol == 0:
+                            break
+                        if oc == 1:
+                            cmt = body[o:o + ol].decode("utf-8")
+                        o += ol + ((-ol) % 4)
+                    epbs.append((cap_len, orig_len, frame, cmt))
+                off += blen
+            self.assertEqual(len(epbs), 2)
+            self.assertEqual(epbs[0][1] - epbs[0][0], 3403 - 969)
+            self.assertIn(b"nr-rrc.ul.dcch", epbs[0][2])
+            self.assertIn("截断 969/3403 B", epbs[0][3])
+            self.assertEqual(epbs[1][1] - epbs[1][0], 3398 - 964)
+            self.assertIn(b"nr-rrc.ue_nr_cap", epbs[1][2])
+            self.assertIn("UE-NR-Capability", epbs[1][3])
+            self.assertIn("rel17", epbs[1][3])
+            self.assertIn("n78", epbs[1][3])
+
 
 if __name__ == "__main__":
     unittest.main()
