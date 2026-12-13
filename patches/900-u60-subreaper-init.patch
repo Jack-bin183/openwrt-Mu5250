@@ -1,3 +1,5 @@
+diff --git a/procd.c b/procd.c
+index 46ba680..4f5e19c 100644
 --- a/procd.c
 +++ b/procd.c
 @@ -16,6 +16,7 @@
@@ -8,12 +10,14 @@
  
  #include <unistd.h>
  #include <getopt.h>
-@@ -129,10 +130,12 @@
+@@ -129,10 +130,14 @@ int main(int argc, char **argv)
  	ulog_threshold(LOG_DEBUG + 1);
  
  	setsid();
-+	if (getenv("PROCD_SUBREAPER"))
++	if (getenv("PROCD_SUBREAPER")) {
++		umask(0022);
 +		prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
++	}
  	uloop_init();
  	procd_signal();
  	procd_udebug_set_enabled(true);
@@ -22,90 +26,11 @@
  		procd_connect_ubus();
  	else
  		procd_state_next();
---- a/state.c
-+++ b/state.c
-@@ -40,6 +40,37 @@
- 	__STATE_MAX,
- };
- 
-+
-+#include <dirent.h>
-+static void terminate_subreaper_children(int sig)
-+{
-+	DIR *dir = opendir("/proc");
-+	pid_t self = getpid();
-+	if (!dir)
-+		return;
-+	struct dirent *de;
-+	while ((de = readdir(dir)) != NULL) {
-+		char *end = NULL;
-+		long pid = strtol(de->d_name, &end, 10);
-+		if (!end || *end != 0 || pid <= 1 || pid == self)
-+			continue;
-+		char path[64], buf[512];
-+		snprintf(path, sizeof(path), "/proc/%ld/status", pid);
-+		FILE *f = fopen(path, "r");
-+		if (!f)
-+			continue;
-+		long ppid = 0;
-+		while (fgets(buf, sizeof(buf), f)) {
-+			if (sscanf(buf, "PPid:\t%ld", &ppid) == 1)
-+				break;
-+		}
-+		fclose(f);
-+		if (ppid == self)
-+			kill((pid_t)pid, sig);
-+	}
-+	closedir(dir);
-+}
-+
- static int state = STATE_NONE;
- static int reboot_event;
- 
-@@ -132,15 +163,20 @@
- 	switch (state) {
- 	case STATE_EARLY:
- 		LOG("- early -\n");
--		watchdog_init(0);
--		hotplug("/etc/hotplug.json");
-+		if (!getenv("PROCD_SUBREAPER")) {
-+			watchdog_init(0);
-+			hotplug("/etc/hotplug.json");
-+		} else if (access("/etc/hotplug-u60.json", R_OK) == 0) {
-+			hotplug("/etc/hotplug-u60.json");
-+		}
- 		procd_coldplug();
- 		break;
- 
- 	case STATE_UBUS:
--		// try to reopen incase the wdt was not available before coldplug
--		watchdog_init(0);
--		set_stdio("console");
-+		if (!getenv("PROCD_SUBREAPER")) {
-+			watchdog_init(0);
-+			set_stdio("console");
-+		}
- 		p = getpwnam("ubus");
- 		if (p) {
- 			int ret;
-@@ -184,6 +220,14 @@
- 		break;
- 
- 	case STATE_HALT:
-+		if (getenv("PROCD_SUBREAPER")) {
-+			signal(SIGCHLD, SIG_IGN);
-+			terminate_subreaper_children(SIGTERM);
-+			sleep(1);
-+			terminate_subreaper_children(SIGKILL);
-+			sync();
-+			exit(EXIT_SUCCESS);
-+		}
- 		// To prevent killed processes from interrupting the sleep
- 		signal(SIGCHLD, SIG_IGN);
- 		LOG("- SIGTERM processes -\n");
+diff --git a/signal.c b/signal.c
+index 7cbbe1a..b05292c 100644
 --- a/signal.c
 +++ b/signal.c
-@@ -85,9 +85,35 @@
+@@ -85,9 +85,35 @@ struct sigaction sa_dummy = {
  	.sa_flags = SA_SIGINFO
  };
  
@@ -141,3 +66,94 @@
  	if (getpid() != 1)
  		return;
  	sigaction(SIGTERM, &sa_shutdown, NULL);
+diff --git a/state.c b/state.c
+index 8464ba9..4303d3c 100644
+--- a/state.c
++++ b/state.c
+@@ -40,6 +40,37 @@ enum {
+ 	__STATE_MAX,
+ };
+ 
++#include <dirent.h>
++#include <sys/stat.h>
++static void terminate_subreaper_children(int sig)
++{
++	DIR *dir = opendir("/proc");
++	pid_t self = getpid();
++	if (!dir)
++		return;
++	struct dirent *de;
++	while ((de = readdir(dir)) != NULL) {
++		char *end = NULL;
++		long pid = strtol(de->d_name, &end, 10);
++		if (!end || *end != 0 || pid <= 1 || pid == self)
++			continue;
++		char path[64], buf[512];
++		snprintf(path, sizeof(path), "/proc/%ld/status", pid);
++		FILE *f = fopen(path, "r");
++		if (!f)
++			continue;
++		long ppid = 0;
++		while (fgets(buf, sizeof(buf), f)) {
++			if (sscanf(buf, "PPid:\t%ld", &ppid) == 1)
++				break;
++		}
++		fclose(f);
++		if (ppid == self)
++			kill((pid_t)pid, sig);
++	}
++	closedir(dir);
++}
++
+ static int state = STATE_NONE;
+ static int reboot_event;
+ 
+@@ -132,15 +163,27 @@ static void state_enter(void)
+ 	switch (state) {
+ 	case STATE_EARLY:
+ 		LOG("- early -\n");
+-		watchdog_init(0);
+-		hotplug("/etc/hotplug.json");
+-		procd_coldplug();
++		if (!getenv("PROCD_SUBREAPER")) {
++			watchdog_init(0);
++			hotplug("/etc/hotplug.json");
++			procd_coldplug();
++		} else {
++			if (access("/etc/hotplug-u60.json", R_OK) == 0)
++				hotplug("/etc/hotplug-u60.json");
++			ignore(symlink("/tmp/shm", "/dev/shm"));
++			procd_state_next();
++		}
+ 		break;
+ 
+ 	case STATE_UBUS:
+-		// try to reopen incase the wdt was not available before coldplug
+-		watchdog_init(0);
+-		set_stdio("console");
++		if (!getenv("PROCD_SUBREAPER")) {
++			watchdog_init(0);
++			set_stdio("console");
++		} else {
++			chmod("/", 0755);
++			mkdir("/var/run", 0755);
++			chmod("/var/run", 0755);
++		}
+ 		p = getpwnam("ubus");
+ 		if (p) {
+ 			int ret;
+@@ -184,6 +227,14 @@ static void state_enter(void)
+ 		break;
+ 
+ 	case STATE_HALT:
++		if (getenv("PROCD_SUBREAPER")) {
++			signal(SIGCHLD, SIG_IGN);
++			terminate_subreaper_children(SIGTERM);
++			sleep(1);
++			terminate_subreaper_children(SIGKILL);
++			sync();
++			exit(EXIT_SUCCESS);
++		}
+ 		// To prevent killed processes from interrupting the sleep
+ 		signal(SIGCHLD, SIG_IGN);
+ 		LOG("- SIGTERM processes -\n");

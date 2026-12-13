@@ -1412,8 +1412,19 @@ function poll_sms_summary() {
 	if (cached_slow.sim_state != 'ready') return;
 	let rj = safe_json(sh('/usr/sbin/u60-nas-ctl sms-list-raw'), {});
 	let items = rj.items || [];
+	let nv_raw_cnt = 0;
+	for (let it in items) {
+		if (it && (it.storage || 'nv') == 'nv') nv_raw_cnt++;
+	}
+	// Proactively archive & offload NV SMS slots before Qualcomm's 50-slot ME limit rejects incoming SMS
+	if (nv_raw_cnt >= 28) {
+		system('/usr/bin/u60-ctl sms-list >/dev/null 2>&1');
+		rj = safe_json(sh('/usr/sbin/u60-nas-ctl sms-list-raw'), {});
+		items = rj.items || [];
+	}
 	let groups = {};
 	let singles = [];
+	let live_fps = {};
 	for (let it in items) {
 		if (!it || !it.pdu) continue;
 		let dec = decode_sms_pdu_summary(it.pdu);
@@ -1431,6 +1442,7 @@ function poll_sms_summary() {
 			}
 		} else if (dec.text) {
 			dec.ids = [ dec.id ];
+			live_fps[`${dec.sender || ''}|${dec.time || ''}|${dec.text || ''}`] = true;
 			push(singles, dec);
 		}
 	}
@@ -1442,7 +1454,23 @@ function poll_sms_summary() {
 		if (full_txt) {
 			g.base.text = full_txt;
 			g.base.ids = g.ids;
+			live_fps[`${g.base.sender || ''}|${g.base.time || ''}|${full_txt}`] = true;
 			push(singles, g.base);
+		}
+	}
+	let arch = safe_json(read_first('/data/openwrt-custom/state/sms-archive.json', ''), null);
+	if (arch && type(arch.messages) == 'array') {
+		for (let am in arch.messages) {
+			if (!am || !am.id) continue;
+			let fp = `${am.sender || ''}|${am.time || ''}|${am.text || ''}`;
+			if (live_fps[fp]) continue;
+			push(singles, {
+				id: am.id,
+				ids: [ am.id ],
+				sender: am.sender || '',
+				time: am.time || '',
+				text: am.text || ''
+			});
 		}
 	}
 	let best_sms = null;
@@ -3089,6 +3117,9 @@ function build_full_state(ui_active) {
 		sip_port: int(vj.sip_port || vcfg_fb.sip_port || 5060),
 		sip_registered: !!vj.sip_registered,
 		sip_peer: vj.sip_peer || '',
+		vm_active: !!vj.vm_active,
+		vm_phase: int(vj.vm_phase || 0),
+		vm_unread: (vj.vm_unread != null) ? int(vj.vm_unread) : null,
 		https_ready: !!vj.https_ready,
 		ws_clients: int(vj.ws_clients || 0)
 	};

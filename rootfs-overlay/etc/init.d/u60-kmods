@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+
+START=18
+STOP=88
+
+boot() {
+	start
+}
+
+start() {
+	[ -x /usr/sbin/u60-kmod-ctl ] || return 0
+	/usr/sbin/u60-kmod-ctl load >/tmp/u60-kmods.log 2>&1 || :
+}
+
+reload() {
+	start
+}

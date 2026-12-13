@@ -99,5 +99,17 @@
 		"depends": {
 			"acl": [ "luci-app-u60" ]
 		}
+	},
+
+	"admin/services/u60kmods": {
+		"title": "内核模块管理",
+		"order": 15,
+		"action": {
+			"type": "view",
+			"path": "u60/kmods"
+		},
+		"depends": {
+			"acl": [ "luci-app-u60" ]
+		}
 	}
 }

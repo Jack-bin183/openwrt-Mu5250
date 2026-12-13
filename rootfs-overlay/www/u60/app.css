@@ -12,11 +12,18 @@
   --red: #ef4444;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bot: env(safe-area-inset-bottom, 0px);
+  --tab-safe-bot: min(env(safe-area-inset-bottom, 0px), 8px);
   --app-h: 100dvh;
 }
 
-html.ios-pwa.ios-pwa-inset-clipped {
-  --safe-bot: 0px;
+html.ios-pwa {
+  --tab-safe-bot: 15px;
+}
+
+html.ios-pwa,
+html.ios-pwa body {
+  height: 100vh !important;
+  min-height: 100vh !important;
 }
 
 * {
@@ -53,11 +60,10 @@ html.ios-pwa textarea {
   top: 0;
   left: 0;
   right: 0;
-  bottom: 0;
   display: flex;
   flex-direction: column;
   width: 100%;
-  height: var(--app-h, 100%);
+  height: var(--app-h, 100dvh);
   max-width: 560px;
   margin: 0 auto;
   overflow: hidden;
@@ -138,7 +144,7 @@ html.ios-pwa textarea {
   overflow-y: auto;
   overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
-  padding: 14px 14px calc(78px + var(--safe-bot));
+  padding: 14px 14px calc(72px + var(--tab-safe-bot));
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -436,15 +442,13 @@ button:disabled, select:disabled, input:disabled {
 }
 
 .tabbar {
-  position: fixed;
+  position: absolute;
   bottom: 0;
   left: 0;
   right: 0;
-  max-width: 560px;
-  margin: 0 auto;
   display: flex;
   justify-content: space-around;
-  padding: 7px 6px calc(6px + var(--safe-bot));
+  padding: 8px 10px calc(6px + var(--tab-safe-bot));
   background: rgba(11, 16, 28, 0.92);
   backdrop-filter: blur(22px);
   -webkit-backdrop-filter: blur(22px);
@@ -452,15 +456,12 @@ button:disabled, select:disabled, input:disabled {
   z-index: 30;
 }
 
-.tabbar::after {
-  content: "";
-  position: absolute;
-  left: 0;
-  right: 0;
-  top: 100%;
-  height: 80px;
-  background: #0b101c;
-  pointer-events: none;
+html.kb-open .tabbar {
+  display: none;
+}
+
+html.kb-open .main-scroll {
+  padding-bottom: 16px;
 }
 
 .tab-item {
@@ -482,7 +483,10 @@ button:disabled, select:disabled, input:disabled {
 
 .overlay {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--app-h, 100dvh);
   background: rgba(3, 7, 18, 0.72);
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
@@ -906,11 +910,11 @@ button:disabled, select:disabled, input:disabled {
 .u60-ca-table col.col-pci  { width: 9%; }
 .u60-ca-table col.col-band { width: 9.5%; }
 .u60-ca-table col.col-freq { width: 14%; }
-.u60-ca-table col.col-bw   { width: 10%; }
-.u60-ca-table col.col-rsrp { width: 12%; }
-.u60-ca-table col.col-rsrq { width: 12%; }
+.u60-ca-table col.col-bw   { width: 11.5%; }
+.u60-ca-table col.col-rsrp { width: 11.5%; }
+.u60-ca-table col.col-rsrq { width: 11.5%; }
 .u60-ca-table col.col-sinr { width: 11%; }
-.u60-ca-table col.col-rssi { width: 12%; }
+.u60-ca-table col.col-rssi { width: 11.5%; }
 
 .u60-ca-table th,
 .u60-ca-table td {

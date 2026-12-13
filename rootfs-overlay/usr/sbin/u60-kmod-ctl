@@ -1,0 +1,1602 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""
+u60-kmod-ctl: Universal 5.15-Baseline Kernel Module Unlock & Safe Loader for ZTE U60 Pro (MU5250)
+
+Capabilities:
+  - `status [--json]` : Inspect active slot, live/on-disk sig_enforce, AVB_LE v3 signature,
+                        stock boot backup integrity, loaded external .ko modules, and BBR+fq state.
+  - `enable`          : Dynamically locate `sig_enforce` via `struct kernel_param` inside the
+                        active slot's own `boot` partition (compatible across B27/B28/B31 5.15.x-perf),
+                        save an immutable verified stock backup before touching flash, patch the single
+                        `sig_enforce` byte (0x01 -> 0x00), re-sign with Qualcomm AVB_LE v3 RSA-2048,
+                        flush block buffers (`fsync` + `BLKFLSBUF`), verify full physical eMMC read-back
+                        SHA-256 (auto-rollback on mismatch), and load external modules + BBR+fq.
+  - `disable`         : Restore the verified stock `boot` backup to the active slot, verify full
+                        physical eMMC read-back SHA-256 matches original factory hash bit-for-bit.
+  - `load`            : Safe boot-time loader: checks `sig_enforce == N`, extracts all ~17,100 live
+                        vmlinux symbol CRCs from active `boot` Image, verifies 100% of `.ko` symbol
+                        CRCs before loading, dynamically adapts `.modinfo` `vermagic` across 5.15.x-perf
+                        point releases, loads modules in dependency order, and enables `BBR + fq`.
+"""
+
+import fcntl
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tarfile
+import time
+
+STATE_DIR = "/data/openwrt-custom/state"
+BUILTIN_KMOD_DIR = "/usr/lib/u60-kmods"
+CUSTOM_KMOD_BASE = "/data/openwrt-custom/kmods"
+USER_EXTRA_KMOD_DIR = os.path.join(CUSTOM_KMOD_BASE, "extra")
+RUNTIME_KMOD_BASE = "/tmp/u60-kmods"
+LOCK_FILE = "/tmp/u60-kmod-ctl.lock"
+BOOT_CACHE_JSON = "/tmp/u60-kmod-bootcache.json"
+SDK_EXPORT_TAR = "/tmp/u60pro-kmod-sdk.tar.gz"
+ENABLED_FLAG = os.path.join(STATE_DIR, "kmods.enabled")
+BBR_DISABLED_FLAG = os.path.join(STATE_DIR, "bbr.disabled")
+DISABLED_KMODS_JSON = os.path.join(STATE_DIR, "kmods-disabled.json")
+
+PROTECTED_STOCK_MODULES = {
+    "wlan", "cnss2", "cnss_nl", "cnss_prealloc", "cnss_utils", "cnss_plat_ipc_qmi_svc",
+    "wlan_firmware_service", "ipam", "gsim", "ipa_clientsm", "ipanetm", "ecmipam", "rndisipam",
+    "rmnet_core", "rmnet_eth", "rmnet_sch", "spf_core_dlkm", "q6_dlkm", "q6_notifier_dlkm",
+    "q6_pdr_dlkm", "gpr_dlkm", "audio_pkt_dlkm", "audio_prm_dlkm", "audpkt_ion_dlkm",
+    "machine_dlkm", "platform_dlkm", "adsp_loader_dlkm", "snd_event_dlkm", "stub_dlkm",
+    "sitronix_ts", "btpower", "smcinvoke_dlkm", "smem_mailbox", "qce50_dlkm", "qcedev_mod_dlkm",
+    "qrng_dlkm", "qca_phy",
+}
+
+BLKFLSBUF = 0x1261  # Linux <linux/fs.h> _IO(0x12, 97): flush block device buffer cache
+KVA_BASE = 0xFFFFFFC008000000
+
+# Qualcomm / ABL LinuxLoader.efi AVB_LE v3 RSA-2048 key (verified across B27/B28/B31 5.15-perf)
+AVBLE_RSA_E = 65537
+AVBLE_RSA_N = int(
+    "a6c648e4f68b422afcb04a7a0f1a5e40788bbd30bda1bfdcb45348314211cd83"
+    "70487558008250434ba9cfee818ca457a255b2845caac93fbade4c1b54def006"
+    "3e3f3b5f6d78a3eb8f6facfc2f1ffc2058db5d8604e145f2989a410046456c05"
+    "5ce77cc0256f22e2de76a1acc882f7155b0cffc1b1a817b4fc0b9889ba2cfcad"
+    "db03d848dd381bc66e1a6dd98b19737933fc7c5f9b9c914fdc651b1cbf66f3da"
+    "797c7f19e9af7534b2a02fa7f42b9c4df5c868c5cb896ea0728e14224f1ad832"
+    "04939154d254da5e62abb65356aa8e176de72028be5068048d38f66f3e326f61"
+    "47bae75edd335ad9978ed39d0a784b31fe7441c87d771d8b63677c2de1d3f121",
+    16,
+)
+AVBLE_RSA_D = int(
+    "3e38ae4b965c40748f502a893d8745f0e1c8a8ee3d61d2964244ec234c961dc9"
+    "d323857c2ebc6fbb9bc82046c8d8b31beaf9f41f83ff481459e0c41e525cd6ca"
+    "4d8103e2c79201fe49c68d908cf86ef5969149644dffca3c07894d850fb2a8e9"
+    "9b4ed6714dc6180af29aea18efba44fb17bc52d36e37db986f8cd7fd5293a435"
+    "92d8286e95fff0590bf77249ef86d95fc4e2c471550ea53a035d529f841e47f8"
+    "7ba26d08e6e6a3b8ee0d06dabea12625693278ffb5494bd74779ede1e840d924"
+    "da8a53f41ae5fb3cc8019391d1b4f933ba9d117cdf17f3819bfd668fec936f4c"
+    "3c59f33c349115e7d06d8bed67b383ca3345df7d7e318a9f99ad1acd61ae7e8d",
+    16,
+)
+PKCS1_SHA256_DER = bytes.fromhex("3031300d060960864801650304020105000420")
+
+# Ordered module load list (parents before dependents)
+DEFAULT_MODULES = [
+    "tcp_bbr.ko",
+    "nft_fib_inet.ko",
+    "macvlan.ko",
+    "r8152.ko",
+    "usbserial.ko",
+    "usb_wwan.ko",
+    "option.ko",
+]
+
+
+def _pkcs1_v15_sha256_em(digest: bytes) -> bytes:
+    assert len(digest) == 32
+    t = PKCS1_SHA256_DER + digest
+    pad_len = 256 - 3 - len(t)
+    return b"\x00\x01" + (b"\xff" * pad_len) + b"\x00" + t
+
+
+def avble_sign_digest(digest: bytes) -> bytes:
+    em = _pkcs1_v15_sha256_em(digest)
+    sig_int = pow(int.from_bytes(em, "big"), AVBLE_RSA_D, AVBLE_RSA_N)
+    sig = sig_int.to_bytes(256, "big")
+    if not avble_verify_digest(digest, sig):
+        raise RuntimeError("Internal RSA-2048 self-verification failed")
+    return sig
+
+
+def avble_verify_digest(digest: bytes, sig: bytes) -> bool:
+    if len(sig) != 256 or len(digest) != 32:
+        return False
+    sig_int = int.from_bytes(sig, "big")
+    if sig_int <= 0 or sig_int >= AVBLE_RSA_N:
+        return False
+    rec = pow(sig_int, AVBLE_RSA_E, AVBLE_RSA_N).to_bytes(256, "big")
+    return rec == _pkcs1_v15_sha256_em(digest)
+
+
+def read_text_first(path: str, default: str = "") -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def detect_active_boot_partition():
+    """Returns (slot_label, part_name, dev_path) for the CURRENT active slot only."""
+    cmdline = read_text_first("/proc/cmdline", "")
+    slot = "a"
+    if "SLOT_SUFFIX=_b" in cmdline or "androidboot.slot_suffix=_b" in cmdline or "root=/dev/mmcblk0p60" in cmdline:
+        slot = "b"
+    want_partname = "boot_b" if slot == "b" else "boot"
+
+    sys_mmc = "/sys/block/mmcblk0"
+    if os.path.isdir(sys_mmc):
+        for entry in sorted(os.listdir(sys_mmc)):
+            if not entry.startswith("mmcblk0p"):
+                continue
+            uevent = read_text_first(os.path.join(sys_mmc, entry, "uevent"), "")
+            kv = {}
+            for ln in uevent.splitlines():
+                if "=" in ln:
+                    k, v = ln.split("=", 1)
+                    kv[k.strip()] = v.strip()
+            if kv.get("PARTNAME") == want_partname and kv.get("DEVNAME"):
+                dev_path = "/dev/" + kv["DEVNAME"]
+                if os.path.exists(dev_path):
+                    return slot, want_partname, dev_path
+    raise RuntimeError(f"Cannot resolve block device for active slot _{slot} ({want_partname})")
+
+
+def parse_boot_v2_header(hdr: bytes):
+    if len(hdr) < 2048 or hdr[:8] != b"ANDROID!":
+        raise RuntimeError("Invalid Android boot image magic")
+    ksz, kaddr, rsz, raddr, ssz, saddr, tags_addr, pgsz, hdr_ver, os_ver = struct.unpack_from("<10I", hdr, 8)
+    if hdr_ver != 2 or pgsz != 4096:
+        raise RuntimeError(f"Unsupported boot header version={hdr_ver} pagesize={pgsz}")
+    rdtbo_sz, rdtbo_off, hdr_sz, dtb_sz, dtb_addr = struct.unpack_from("<IQIIQ", hdr, 1632)
+    align = lambda x, p=pgsz: ((x + p - 1) // p) * p
+    img_sz = pgsz + align(ksz) + align(rsz) + align(ssz) + align(rdtbo_sz) + align(dtb_sz)
+    if ksz < 0x1000000 or dtb_sz == 0 or img_sz + pgsz > 73400320:
+        raise RuntimeError(f"Out-of-bounds boot sizes: ksz=0x{ksz:x} dtb_sz=0x{dtb_sz:x} img_sz=0x{img_sz:x}")
+    return {
+        "ksz": ksz,
+        "pgsz": pgsz,
+        "dtb_sz": dtb_sz,
+        "img_sz": img_sz,
+    }
+
+
+def locate_sig_enforce_in_kernel(kimg: bytes) -> int:
+    """
+    Universal dynamic locator across all 5.15.x-perf builds (verified on 5.15.185 & 5.15.194):
+      1. Finds unique `"module.sig_enforce\\0"` param name string in `.rodata` / `.data`.
+      2. Finds unique `struct kernel_param` entry holding `KVA_BASE + param_str_off`.
+      3. Extracts `.arg` (`&sig_enforce`) at `kernel_param + 0x20` and verifies no ELF RELA
+         `R_AARCH64_RELATIVE` (`r_offset`) overwrites it at boot.
+    """
+    if len(kimg) < 0x40 or kimg[0x38:0x3C] != b"ARMd":
+        raise RuntimeError("Kernel payload is not an uncompressed ARM64 Image (magic ARM\\x64 missing)")
+
+    needle = b"module.sig_enforce\x00"
+    s_off = kimg.find(needle)
+    if s_off < 0 or kimg.find(needle, s_off + 1) >= 0:
+        raise RuntimeError("Cannot uniquely locate 'module.sig_enforce' parameter string in Image")
+
+    ptr_bytes = struct.pack("<Q", KVA_BASE + s_off)
+    kp_off = kimg.find(ptr_bytes)
+    if kp_off < 0 or kimg.find(ptr_bytes, kp_off + 1) >= 0:
+        raise RuntimeError("Cannot uniquely locate struct kernel_param for module.sig_enforce")
+
+    arg_va = struct.unpack_from("<Q", kimg, kp_off + 0x20)[0]
+    arg_off = arg_va - KVA_BASE
+    if not (0x1800000 <= arg_off <= len(kimg) - 8):
+        raise RuntimeError(f"Resolved sig_enforce offset out of range: 0x{arg_off:x}")
+
+    # Ensure zero R_AARCH64_RELATIVE (0x403) r_offset targets arg_va
+    rela_prefix = struct.pack("<QQ", arg_va, 0x403)
+    if rela_prefix in kimg:
+        raise RuntimeError("Unexpected R_AARCH64_RELATIVE r_offset targeting sig_enforce")
+
+    cur_qword = kimg[arg_off : arg_off + 8]
+    if cur_qword not in (b"\x01\x00\x00\x00\x00\x00\x00\x00", b"\x00\x00\x00\x00\x00\x00\x00\x00"):
+        raise RuntimeError(f"Unexpected bytes at sig_enforce (+0x{arg_off:x}): {cur_qword.hex()}")
+
+    return arg_off
+
+
+def locate_uts_and_vermagic_in_kernel(kimg: bytes):
+    """
+    Dynamically locates:
+      1. `init_uts_ns.name.release[65]` (`uname -r` / `/proc/sys/kernel/osrelease` buffer in `.data`)
+         without touching `.rodata` `vermagic[]` (so stock signed `.ko` modules keep matching `vermagic`).
+      2. Kernel `.rodata` `vermagic` base release string (e.g. `"5.15.194-perf"`).
+    """
+    vm_m = re.search(rb"(5\.15\.[0-9A-Za-z._-]+) SMP preempt mod_unload modversions aarch64\x00", kimg)
+    if not vm_m:
+        raise RuntimeError("Cannot locate kernel vermagic string in Image")
+    vermagic_rel = vm_m.group(1).decode("ascii")
+
+    uts_prefix = b"Linux" + (b"\x00" * 60) + b"(none)" + (b"\x00" * 59)
+    idx = kimg.find(uts_prefix)
+    if idx < 0 or kimg.find(uts_prefix, idx + 1) >= 0:
+        raise RuntimeError("Cannot uniquely locate init_uts_ns.name in Image")
+
+    rel_off = idx + 130
+    mach_off = rel_off + 130
+    if kimg[mach_off : mach_off + 65] != b"aarch64" + (b"\x00" * 58):
+        raise RuntimeError("init_uts_ns.name.machine validation failed")
+
+    for off in range(rel_off & ~7, rel_off + 65, 8):
+        if struct.pack("<QQ", KVA_BASE + off, 0x403) in kimg:
+            raise RuntimeError("Unexpected R_AARCH64_RELATIVE r_offset targeting init_uts_ns.name.release")
+
+    cur_rel = kimg[rel_off : rel_off + 65].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+    if len(vermagic_rel) + len("-patched") >= 65:
+        raise RuntimeError(f"Base release string too long for 65-byte utsname buffer: {vermagic_rel}")
+
+    return rel_off, cur_rel, vermagic_rel
+
+
+def inspect_boot_device(dev_path: str):
+    """Reads and cryptographically inspects a boot partition or boot image file."""
+    with open(dev_path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        total_size = f.tell()
+        f.seek(0)
+        hdr = f.read(4096)
+        meta = parse_boot_v2_header(hdr)
+        img_sz = meta["img_sz"]
+        pgsz = meta["pgsz"]
+        if total_size < img_sz + pgsz:
+            raise RuntimeError(f"{dev_path}: size {total_size} smaller than ImageSize+4096 ({img_sz + pgsz})")
+
+        f.seek(0)
+        body = bytearray(f.read(img_sz))
+        tail_page = f.read(pgsz)
+        sig = bytes(tail_page[:256])
+        tail_pad = bytes(tail_page[256:])
+
+        full_h = hashlib.sha256()
+        body_digest = hashlib.sha256(body).digest()
+        full_h.update(body)
+        full_h.update(tail_page)
+
+        rem = total_size - (img_sz + pgsz)
+        non_zero_rest = False
+        while rem > 0:
+            chunk = f.read(min(1048576, rem))
+            if not chunk:
+                break
+            full_h.update(chunk)
+            if not non_zero_rest and any(chunk):
+                non_zero_rest = True
+            rem -= len(chunk)
+
+    if any(tail_pad) or non_zero_rest:
+        raise RuntimeError(f"{dev_path}: unexpected non-zero trailing data past 256-byte AVB_LE signature")
+
+    sig_valid = avble_verify_digest(body_digest, sig)
+    kimg_bytes = bytes(memoryview(body)[pgsz : pgsz + meta["ksz"]])
+    sig_enforce_koff = locate_sig_enforce_in_kernel(kimg_bytes)
+    sig_enforce_val = body[pgsz + sig_enforce_koff]
+    uts_rel_koff, uts_release, vermagic_release = locate_uts_and_vermagic_in_kernel(kimg_bytes)
+
+    return {
+        "total_size": total_size,
+        "ksz": meta["ksz"],
+        "pgsz": pgsz,
+        "dtb_sz": meta["dtb_sz"],
+        "img_sz": img_sz,
+        "body": body,
+        "sig": sig,
+        "sig_valid": sig_valid,
+        "body_sha256": body_digest.hex(),
+        "full_sha256": full_h.hexdigest(),
+        "sig_enforce_koff": sig_enforce_koff,
+        "sig_enforce_boff": pgsz + sig_enforce_koff,
+        "sig_enforce_val": sig_enforce_val,
+        "uts_rel_koff": uts_rel_koff,
+        "uts_rel_boff": pgsz + uts_rel_koff,
+        "uts_release": uts_release,
+        "vermagic_release": vermagic_release,
+    }
+
+
+def compute_full_sha256_with_zero_pad(prefix_bytes: bytes, total_size: int) -> str:
+    h = hashlib.sha256()
+    h.update(prefix_bytes)
+    rem = total_size - len(prefix_bytes)
+    z1m = b"\x00" * 1048576
+    while rem > 0:
+        n = min(1048576, rem)
+        h.update(z1m if n == 1048576 else z1m[:n])
+        rem -= n
+    return h.hexdigest()
+
+
+def flush_and_readback_sha256(dev_path: str, expected_total_size: int) -> str:
+    """Flushes block buffer cache so read-back comes directly from physical eMMC flash."""
+    fd = os.open(dev_path, os.O_RDONLY)
+    try:
+        try:
+            fcntl.ioctl(fd, BLKFLSBUF, 0)
+        except OSError:
+            pass
+        h = hashlib.sha256()
+        read_total = 0
+        while True:
+            buf = os.read(fd, 1048576)
+            if not buf:
+                break
+            h.update(buf)
+            read_total += len(buf)
+        if read_total != expected_total_size:
+            raise RuntimeError(f"Short readback on {dev_path}: {read_total} != {expected_total_size}")
+        return h.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def write_boot_prefix_and_verify(dev_path: str, payload: bytes, total_size: int, expected_full_sha: str):
+    fd = os.open(dev_path, os.O_RDWR)
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        mv = memoryview(payload)
+        off = 0
+        while off < len(payload):
+            n = os.write(fd, mv[off : off + 1048576])
+            if n <= 0:
+                raise RuntimeError(f"Short write on {dev_path} at offset {off}")
+            off += n
+        os.fsync(fd)
+        try:
+            fcntl.ioctl(fd, BLKFLSBUF, 0)
+        except OSError:
+            pass
+    finally:
+        os.close(fd)
+
+    actual_sha = flush_and_readback_sha256(dev_path, total_size)
+    if actual_sha != expected_full_sha:
+        raise RuntimeError(
+            f"Physical read-back SHA-256 mismatch on {dev_path}: got {actual_sha}, expected {expected_full_sha}"
+        )
+    return actual_sha
+
+
+def backup_paths(slot: str):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    return (
+        os.path.join(STATE_DIR, f"stock-boot-{slot}.img.gz"),
+        os.path.join(STATE_DIR, f"stock-boot-{slot}.json"),
+    )
+
+
+def verify_saved_backup(slot: str):
+    gz_path, meta_path = backup_paths(slot)
+    if not (os.path.isfile(gz_path) and os.path.isfile(meta_path)):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        h = hashlib.sha256()
+        size = 0
+        with gzip.open(gz_path, "rb") as gf:
+            while True:
+                c = gf.read(1048576)
+                if not c:
+                    break
+                h.update(c)
+                size += len(c)
+        if h.hexdigest() != meta.get("payload_sha256") or size != meta.get("payload_size"):
+            return None
+        return meta
+    except Exception:
+        return None
+
+
+def ensure_stock_backup(slot: str, dev_path: str, info: dict):
+    """Saves immutable stock backup ONLY when on-disk boot is genuine unpatched stock (sig_enforce == 1)."""
+    existing = verify_saved_backup(slot)
+    if existing:
+        return existing
+
+    if info["sig_enforce_val"] != 1 or info["uts_release"] != info["vermagic_release"] or not info["sig_valid"]:
+        raise RuntimeError(
+            f"Active boot_{slot} is already modified and no verified stock backup exists at {STATE_DIR}!"
+        )
+
+    gz_path, meta_path = backup_paths(slot)
+    payload = bytes(info["body"]) + info["sig"] + (b"\x00" * (info["pgsz"] - 256))
+    payload_sha = hashlib.sha256(payload).hexdigest()
+    reconstructed_full = compute_full_sha256_with_zero_pad(payload, info["total_size"])
+    if reconstructed_full != info["full_sha256"]:
+        raise RuntimeError("Internal backup reconstruction SHA-256 mismatch")
+
+    tmp_gz = gz_path + ".tmp"
+    with open(tmp_gz, "wb") as raw_f:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw_f, compresslevel=6, mtime=0) as gf:
+            gf.write(payload)
+        raw_f.flush()
+        os.fsync(raw_f.fileno())
+
+    # Decompress-verify before atomic rename
+    chk_h = hashlib.sha256()
+    with gzip.open(tmp_gz, "rb") as gf:
+        while True:
+            c = gf.read(1048576)
+            if not c:
+                break
+            chk_h.update(c)
+    if chk_h.hexdigest() != payload_sha:
+        os.unlink(tmp_gz)
+        raise RuntimeError("Compressed backup verification failed")
+
+    os.replace(tmp_gz, gz_path)
+    meta = {
+        "slot": slot,
+        "dev_path": dev_path,
+        "kernel_release": os.uname().release,
+        "total_size": info["total_size"],
+        "img_sz": info["img_sz"],
+        "payload_size": len(payload),
+        "payload_sha256": payload_sha,
+        "stock_body_sha256": info["body_sha256"],
+        "stock_full_sha256": info["full_sha256"],
+        "sig_enforce_koff": info["sig_enforce_koff"],
+        "saved_ts": int(time.time()),
+    }
+    tmp_meta = meta_path + ".tmp"
+    with open(tmp_meta, "w", encoding="utf-8") as mf:
+        json.dump(meta, mf, indent=2)
+        mf.write("\n")
+        mf.flush()
+        os.fsync(mf.fileno())
+    os.replace(tmp_meta, meta_path)
+    return meta
+
+
+# ---------------- Dynamic KABI CRC Pre-Check & Vermagic Adapter ----------------
+
+def extract_kernel_crc_map(kimg: bytes) -> dict:
+    """
+    Extracts all ~17,100 exported symbol 32-bit MODVERSIONS CRCs directly from ARM64 Image
+    (__ksymtab + __ksymtab_gpl contiguous 12-byte prel32 array followed by __kcrctab + __kcrctab_gpl).
+    """
+    ks0 = None
+    idx = 0
+    while True:
+        p = kimg.find(b"\x00I_BDEV\x00", idx)
+        if p < 0:
+            break
+        idx = p + 1
+        soff = p + 1
+        if 0x1C00000 <= soff <= 0x2400000:
+            for pos in range(0x1E80000, min(0x2080000, len(kimg) - 8), 4):
+                rel = struct.unpack_from("<i", kimg, pos)[0]
+                if pos + rel == soff:
+                    ks0 = pos - 4
+                    break
+        if ks0 is not None:
+            break
+
+    if ks0 is None:
+        raise RuntimeError("Cannot locate __start___ksymtab (I_BDEV) in running kernel Image")
+
+    names = []
+    pos = ks0
+    klen = len(kimg)
+    while pos + 12 <= klen:
+        vr, nr, nsr = struct.unpack_from("<iii", kimg, pos)
+        vo = pos + vr
+        no = pos + 4 + nr
+        nso = (pos + 8 + nsr) if nsr != 0 else 0
+        if not (0 <= vo < klen + 0x1800000 and 0x1C00000 <= no < klen and (nso == 0 or 0x1C00000 <= nso < klen)):
+            break
+        end = kimg.find(b"\x00", no)
+        if end < 0 or end - no > 256:
+            break
+        sname = kimg[no:end].decode("ascii", errors="replace")
+        if not sname or not (sname[0].isalpha() or sname[0] == "_"):
+            break
+        names.append(sname)
+        pos += 12
+
+    if len(names) < 10000:
+        raise RuntimeError(f"Unexpectedly small vmlinux ksymtab count: {len(names)}")
+
+    crc_start = pos
+    return {
+        sname: struct.unpack_from("<I", kimg, crc_start + i * 4)[0]
+        for i, sname in enumerate(names)
+    }
+
+
+def inspect_and_adapt_ko(ko_bytes: bytes, target_release: str, crc_map: dict):
+    """
+    1. Verifies 64-bit ARM64 ELF, struct module size (0x3c0), and 100% of __versions CRCs against crc_map.
+    2. Extracts any __crc_<sym> exports from .symtab so dependent modules (e.g. option.ko -> usb_wwan.ko) validate too.
+    3. Adapts .modinfo `vermagic=` cleanly to `target_release` if needed by appending updated .modinfo at EOF.
+    Returns (adapted_ko_bytes, exported_crcs_dict, mod_name).
+    """
+    if ko_bytes[:4] != b"\x7fELF" or ko_bytes[4] != 2 or ko_bytes[5] != 1:
+        raise RuntimeError("Not a 64-bit little-endian ELF .ko")
+    if struct.unpack_from("<H", ko_bytes, 0x12)[0] != 183:
+        raise RuntimeError("Not an EM_AARCH64 .ko")
+
+    # Strip any trailing signature if user placed a signed .ko
+    marker = b"~Module signature appended~\n"
+    if ko_bytes.endswith(marker):
+        sig_len = struct.unpack_from(">I", ko_bytes, len(ko_bytes) - 28 - 4)[0]
+        ko_bytes = ko_bytes[: len(ko_bytes) - 28 - 12 - sig_len]
+
+    e_shoff = struct.unpack_from("<Q", ko_bytes, 0x28)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", ko_bytes, 0x3A)
+    shdrs = [struct.unpack_from("<IIQQQQIIQQ", ko_bytes, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    shstr_off = shdrs[e_shstrndx][4]
+    cstr = lambda b, o: b[o : b.find(b"\x00", o)].decode("ascii", errors="replace")
+
+    sec_by_name = {}
+    exported_crcs = {}
+    for idx, sh in enumerate(shdrs):
+        nm = cstr(ko_bytes, shstr_off + sh[0])
+        sec_by_name[nm] = (idx, sh)
+        if sh[1] == 2:  # SHT_SYMTAB
+            str_off = shdrs[sh[6]][4]
+            for pos in range(sh[4], sh[4] + sh[5], 24):
+                st_name, _, _, _, st_value, _ = struct.unpack_from("<IBBHQQ", ko_bytes, pos)
+                snm = cstr(ko_bytes, str_off + st_name)
+                if snm.startswith("__crc_"):
+                    exported_crcs[snm[6:]] = st_value & 0xFFFFFFFF
+
+    if ".gnu.linkonce.this_module" not in sec_by_name:
+        raise RuntimeError("Missing .gnu.linkonce.this_module")
+    tm_sz = sec_by_name[".gnu.linkonce.this_module"][1][5]
+    if tm_sz != 0x3C0:
+        raise RuntimeError(f"struct module ABI size mismatch: 0x{tm_sz:x} != 0x3c0")
+
+    if "__versions" not in sec_by_name:
+        raise RuntimeError("Missing __versions section (CONFIG_MODVERSIONS required)")
+    v_sh = sec_by_name["__versions"][1]
+    for pos in range(v_sh[4], v_sh[4] + v_sh[5], 64):
+        crc = struct.unpack_from("<Q", ko_bytes, pos)[0]
+        sname = ko_bytes[pos + 8 : pos + 64].split(b"\x00", 1)[0].decode("ascii")
+        if sname not in crc_map:
+            raise RuntimeError(f"Required kernel symbol {sname!r} missing in running kernel")
+        if crc_map[sname] != crc:
+            raise RuntimeError(
+                f"KABI CRC mismatch on {sname}: module=0x{crc:08x} vs kernel=0x{crc_map[sname]:08x}"
+            )
+
+    if ".modinfo" not in sec_by_name:
+        raise RuntimeError("Missing .modinfo section")
+    mi_idx, mi_sh = sec_by_name[".modinfo"]
+    mi_raw = ko_bytes[mi_sh[4] : mi_sh[4] + mi_sh[5]]
+    want_vm = f"{target_release} SMP preempt mod_unload modversions aarch64".encode("ascii")
+
+    entries = [e for e in mi_raw.split(b"\x00") if e]
+    mod_name = ""
+    changed = False
+    new_entries = []
+    for e in entries:
+        if e.startswith(b"name="):
+            mod_name = e[5:].decode("ascii", errors="replace")
+        if e.startswith(b"vermagic="):
+            if e[9:] != want_vm:
+                e = b"vermagic=" + want_vm
+                changed = True
+        new_entries.append(e)
+
+    if not changed:
+        return ko_bytes, exported_crcs, mod_name
+
+    new_mi = b"\x00".join(new_entries) + b"\x00"
+    out = bytearray(ko_bytes)
+    while len(out) % 8 != 0:
+        out.append(0)
+    new_mi_off = len(out)
+    out.extend(new_mi)
+
+    # Patch sh_offset (+0x18) and sh_size (+0x20) of .modinfo section header in-place
+    sh_ent_pos = e_shoff + mi_idx * e_shentsize
+    struct.pack_into("<QQ", out, sh_ent_pos + 0x18, new_mi_off, len(new_mi))
+    return bytes(out), exported_crcs, mod_name
+
+
+def get_disabled_kmods() -> set:
+    try:
+        with open(DISABLED_KMODS_JSON, "r", encoding="utf-8") as f:
+            arr = json.load(f)
+        if isinstance(arr, list):
+            return {str(x) for x in arr}
+    except Exception:
+        pass
+    return set()
+
+
+def save_disabled_kmods(disabled_set: set):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = DISABLED_KMODS_JSON + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(disabled_set), f, indent=2)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, DISABLED_KMODS_JSON)
+
+
+def invalidate_boot_cache():
+    try:
+        if os.path.exists(BOOT_CACHE_JSON):
+            os.unlink(BOOT_CACHE_JSON)
+    except OSError:
+        pass
+
+
+def inspect_boot_device_cached(dev_path: str):
+    """Fast cached boot inspection keyed by header + signature page + patched offsets."""
+    try:
+        with open(dev_path, "rb") as f:
+            hdr = f.read(4096)
+            meta = parse_boot_v2_header(hdr)
+            f.seek(meta["img_sz"])
+            sig_page = f.read(meta["pgsz"])
+        probe_hash = hashlib.sha256(hdr + sig_page).hexdigest()
+        if os.path.isfile(BOOT_CACHE_JSON):
+            with open(BOOT_CACHE_JSON, "r", encoding="utf-8") as cf:
+                c = json.load(cf)
+            if c.get("dev_path") == dev_path and c.get("probe_hash") == probe_hash:
+                return c["info"]
+    except Exception:
+        probe_hash = ""
+
+    full = inspect_boot_device(dev_path)
+    summary = {k: v for k, v in full.items() if k not in ("body", "sig")}
+    if probe_hash:
+        try:
+            with open(BOOT_CACHE_JSON + ".tmp", "w", encoding="utf-8") as cf:
+                json.dump({"dev_path": dev_path, "probe_hash": probe_hash, "info": summary}, cf)
+            os.replace(BOOT_CACHE_JSON + ".tmp", BOOT_CACHE_JSON)
+        except Exception:
+            pass
+    return summary
+
+
+def parse_ko_modinfo_light(ko_bytes: bytes) -> dict:
+    """Lightweight .modinfo parser for listing installed .ko metadata without full CRC scan."""
+    marker = b"~Module signature appended~\n"
+    if ko_bytes.endswith(marker) and len(ko_bytes) > 64:
+        sig_len = struct.unpack_from(">I", ko_bytes, len(ko_bytes) - 28 - 4)[0]
+        if 0 < sig_len < len(ko_bytes) - 64:
+            ko_bytes = ko_bytes[: len(ko_bytes) - 28 - 12 - sig_len]
+    if len(ko_bytes) < 64 or ko_bytes[:4] != b"\x7fELF" or ko_bytes[4] != 2 or ko_bytes[5] != 1:
+        return {}
+    e_shoff = struct.unpack_from("<Q", ko_bytes, 0x28)[0]
+    e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHH", ko_bytes, 0x3A)
+    shdrs = [struct.unpack_from("<IIQQQQIIQQ", ko_bytes, e_shoff + i * e_shentsize) for i in range(e_shnum)]
+    shstr_off = shdrs[e_shstrndx][4]
+    cstr = lambda b, o: b[o : b.find(b"\x00", o)].decode("ascii", errors="replace")
+    out = {}
+    for sh in shdrs:
+        if cstr(ko_bytes, shstr_off + sh[0]) == ".modinfo":
+            for item in ko_bytes[sh[4] : sh[4] + sh[5]].split(b"\x00"):
+                if b"=" in item:
+                    k, v = item.decode("utf-8", errors="replace").split("=", 1)
+                    out[k] = v
+            break
+    return out
+
+
+def extract_kernel_symvers_entries(kimg: bytes):
+    """
+    Returns list of (sym_name, crc_u32, export_type, namespace_str) across __ksymtab + __ksymtab_gpl.
+    Detects the boundary between __ksymtab and __ksymtab_gpl via alphabetical sort wrap-around.
+    """
+    ks0 = None
+    idx = 0
+    while True:
+        p = kimg.find(b"\x00I_BDEV\x00", idx)
+        if p < 0:
+            break
+        idx = p + 1
+        soff = p + 1
+        if 0x1C00000 <= soff <= 0x2400000:
+            for pos in range(0x1E80000, min(0x2080000, len(kimg) - 8), 4):
+                rel = struct.unpack_from("<i", kimg, pos)[0]
+                if pos + rel == soff:
+                    ks0 = pos - 4
+                    break
+        if ks0 is not None:
+            break
+    if ks0 is None:
+        raise RuntimeError("Cannot locate __start___ksymtab (I_BDEV) in running kernel Image")
+
+    raw_syms = []
+    pos = ks0
+    klen = len(kimg)
+    while pos + 12 <= klen:
+        vr, nr, nsr = struct.unpack_from("<iii", kimg, pos)
+        vo = pos + vr
+        no = pos + 4 + nr
+        nso = (pos + 8 + nsr) if nsr != 0 else 0
+        if not (0 <= vo < klen + 0x1800000 and 0x1C00000 <= no < klen and (nso == 0 or 0x1C00000 <= nso < klen)):
+            break
+        end = kimg.find(b"\x00", no)
+        if end < 0 or end - no > 256:
+            break
+        sname = kimg[no:end].decode("ascii", errors="replace")
+        if not sname or not (sname[0].isalpha() or sname[0] == "_"):
+            break
+        ns_str = ""
+        if nso:
+            ns_end = kimg.find(b"\x00", nso)
+            if ns_end > nso:
+                ns_str = kimg[nso:ns_end].decode("ascii", errors="replace")
+        raw_syms.append((sname, ns_str))
+        pos += 12
+
+    if len(raw_syms) < 10000:
+        raise RuntimeError(f"Unexpectedly small vmlinux ksymtab count: {len(raw_syms)}")
+
+    crc_start = pos
+    is_gpl = False
+    prev_name = ""
+    out = []
+    for i, (sname, ns_str) in enumerate(raw_syms):
+        if i > 0 and not is_gpl and sname < prev_name:
+            is_gpl = True
+        prev_name = sname
+        crc = struct.unpack_from("<I", kimg, crc_start + i * 4)[0]
+        out.append((sname, crc, "EXPORT_SYMBOL_GPL" if is_gpl else "EXPORT_SYMBOL", ns_str))
+    return out
+
+
+def get_loaded_modules() -> set:
+    loaded = set()
+    for ln in read_text_first("/proc/modules", "").splitlines():
+        parts = ln.split()
+        if parts:
+            loaded.add(parts[0])
+    return loaded
+
+
+def apply_bbr_sysctl() -> bool:
+    if os.path.exists(BBR_DISABLED_FLAG):
+        return False
+    avail = read_text_first("/proc/sys/net/ipv4/tcp_available_congestion_control", "")
+    if "bbr" not in avail.split():
+        return False
+    subprocess.run(["sysctl", "-w", "net.core.default_qdisc=fq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["sysctl", "-w", "net.ipv4.tcp_congestion_control=bbr"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return read_text_first("/proc/sys/net/ipv4/tcp_congestion_control", "") == "bbr"
+
+
+def cmd_load(dev_path: str = None) -> dict:
+    uname_r = os.uname().release
+    sig_enf = read_text_first("/sys/module/module/parameters/sig_enforce", "Y")
+    if not uname_r.startswith("5.15.") or sig_enf != "N":
+        return {
+            "ok": True,
+            "skipped": True,
+            "reason": f"sig_enforce={sig_enf}, kernel={uname_r}",
+            "loaded": [],
+            "bbr_active": read_text_first("/proc/sys/net/ipv4/tcp_congestion_control", "") == "bbr",
+        }
+
+    if not dev_path:
+        _, _, dev_path = detect_active_boot_partition()
+
+    with open(dev_path, "rb") as f:
+        hdr = f.read(4096)
+        meta = parse_boot_v2_header(hdr)
+        f.seek(meta["pgsz"])
+        kimg = f.read(meta["ksz"])
+
+    _, _, vermagic_rel = locate_uts_and_vermagic_in_kernel(kimg)
+    crc_map = extract_kernel_crc_map(kimg)
+
+    # Gather candidate modules: built-in list first, then any extra user .ko files
+    disabled_set = get_disabled_kmods()
+    candidates = []
+    seen_files = set()
+    for fname in DEFAULT_MODULES:
+        if fname in disabled_set:
+            seen_files.add(fname)
+            continue
+        p_custom = os.path.join(CUSTOM_KMOD_BASE, uname_r, fname)
+        p_base = os.path.join(CUSTOM_KMOD_BASE, vermagic_rel, fname)
+        p_builtin = os.path.join(BUILTIN_KMOD_DIR, fname)
+        chosen = p_builtin if os.path.isfile(p_builtin) else (
+            p_custom if os.path.isfile(p_custom) else (p_base if os.path.isfile(p_base) else None)
+        )
+        if chosen:
+            candidates.append((fname, chosen))
+            seen_files.add(fname)
+
+    extra_dirs = [USER_EXTRA_KMOD_DIR, os.path.join(CUSTOM_KMOD_BASE, uname_r)]
+    if vermagic_rel != uname_r:
+        extra_dirs.append(os.path.join(CUSTOM_KMOD_BASE, vermagic_rel))
+    for extra_dir in extra_dirs:
+        if os.path.isdir(extra_dir):
+            for fname in sorted(os.listdir(extra_dir)):
+                if not fname.startswith(".") and fname.endswith(".ko") and fname not in seen_files:
+                    if fname in disabled_set:
+                        seen_files.add(fname)
+                        continue
+                    candidates.append((fname, os.path.join(extra_dir, fname)))
+                    seen_files.add(fname)
+
+    run_dir = os.path.join(RUNTIME_KMOD_BASE, uname_r)
+    os.makedirs(run_dir, exist_ok=True)
+    os.makedirs("/lib/modules", exist_ok=True)
+    lib_link = os.path.join("/lib/modules", uname_r)
+    if os.path.islink(lib_link) or not os.path.exists(lib_link):
+        try:
+            if os.path.islink(lib_link):
+                os.unlink(lib_link)
+            os.symlink(run_dir, lib_link)
+        except OSError:
+            pass
+
+    already = get_loaded_modules()
+    loaded_now = []
+    errors = {}
+
+    for fname, src_path in candidates:
+        try:
+            with open(src_path, "rb") as f:
+                raw = f.read()
+            adapted, exp_crcs, mod_name = inspect_and_adapt_ko(raw, vermagic_rel, crc_map)
+            crc_map.update(exp_crcs)
+            dst_path = os.path.join(run_dir, fname)
+            with open(dst_path, "wb") as out_f:
+                out_f.write(adapted)
+
+            mkey = (mod_name or fname[:-3]).replace("-", "_")
+            if mkey in already or fname[:-3].replace("-", "_") in already:
+                loaded_now.append(fname[:-3])
+                continue
+
+            res = subprocess.run(["insmod", dst_path], capture_output=True, text=True)
+            if res.returncode == 0:
+                loaded_now.append(fname[:-3])
+                already.add(mkey)
+            else:
+                errors[fname] = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+        except Exception as exc:
+            errors[fname] = str(exc)
+
+    bbr_on = apply_bbr_sysctl()
+    return {
+        "ok": len(errors) == 0,
+        "skipped": False,
+        "kernel": uname_r,
+        "loaded": loaded_now,
+        "bbr_active": bbr_on,
+        "tcp_cc": read_text_first("/proc/sys/net/ipv4/tcp_congestion_control", ""),
+        "qdisc": read_text_first("/proc/sys/net/core/default_qdisc", ""),
+        "errors": errors,
+    }
+
+
+def cmd_status() -> dict:
+    uname_r = os.uname().release
+    live_sig = read_text_first("/sys/module/module/parameters/sig_enforce", "unknown")
+    slot, part_name, dev_path = detect_active_boot_partition()
+    b_info = inspect_boot_device(dev_path)
+    bkp = verify_saved_backup(slot)
+    loaded = get_loaded_modules()
+    ext_loaded = [
+        m[:-3] for m in DEFAULT_MODULES
+        if m[:-3] in loaded or m[:-3].replace("-", "_") in loaded
+    ]
+    return {
+        "ok": True,
+        "kernel": uname_r,
+        "active_slot": f"_{slot}",
+        "boot_partition": dev_path,
+        "part_name": part_name,
+        "live_sig_enforce": live_sig,
+        "live_unlocked": (live_sig == "N"),
+        "disk_sig_enforce": b_info["sig_enforce_val"],
+        "disk_unlocked": (b_info["sig_enforce_val"] == 0),
+        "disk_kernel_release": b_info["uts_release"],
+        "disk_vermagic_release": b_info["vermagic_release"],
+        "disk_avble_sig_valid": b_info["sig_valid"],
+        "disk_full_sha256": b_info["full_sha256"],
+        "sig_enforce_kernel_offset": f"0x{b_info['sig_enforce_koff']:x}",
+        "stock_backup_verified": bkp is not None,
+        "stock_full_sha256": bkp.get("stock_full_sha256") if bkp else None,
+        "loaded_external_modules": ext_loaded,
+        "tcp_congestion_control": read_text_first("/proc/sys/net/ipv4/tcp_congestion_control", ""),
+        "default_qdisc": read_text_first("/proc/sys/net/core/default_qdisc", ""),
+    }
+
+
+def cmd_enable() -> dict:
+    uname_r = os.uname().release
+    if not uname_r.startswith("5.15."):
+        raise RuntimeError(f"Unsupported kernel baseline: {uname_r} (expected 5.15.x)")
+
+    slot, part_name, dev_path = detect_active_boot_partition()
+    info = inspect_boot_device(dev_path)
+    if not info["sig_valid"]:
+        raise RuntimeError(f"Active {dev_path} ({part_name}) failed AVB_LE v3 RSA-2048 signature check; aborting!")
+
+    bkp = ensure_stock_backup(slot, dev_path, info)
+    target_uts_rel = info["vermagic_release"] + "-patched"
+
+    if info["sig_enforce_val"] == 0 and info["uts_release"] == target_uts_rel:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(ENABLED_FLAG, "w") as f:
+            f.write("1\n")
+        load_res = cmd_load(dev_path)
+        return {
+            "ok": True,
+            "action": "already_enabled",
+            "active_slot": f"_{slot}",
+            "boot_partition": dev_path,
+            "disk_kernel_release": info["uts_release"],
+            "disk_full_sha256": info["full_sha256"],
+            "stock_full_sha256": bkp["stock_full_sha256"],
+            "reboot_required": (
+                read_text_first("/sys/module/module/parameters/sig_enforce", "Y") != "N"
+                or uname_r != target_uts_rel
+            ),
+            "load": load_res,
+        }
+
+    # Build patched boot payload:
+    #   1) sig_enforce 0x01 -> 0x00
+    #   2) init_uts_ns.name.release[65] -> "<vermagic_release>-patched" (e.g. "5.15.194-perf-patched")
+    #   3) fresh RSA-2048 AVB_LE v3 signature
+    patched_body = bytearray(info["body"])
+    patched_body[info["sig_enforce_boff"]] = 0
+    uts_boff = info["uts_rel_boff"]
+    patched_body[uts_boff : uts_boff + 65] = target_uts_rel.encode("ascii").ljust(65, b"\x00")
+    new_digest = hashlib.sha256(patched_body).digest()
+    new_sig = avble_sign_digest(new_digest)
+    patched_payload = bytes(patched_body) + new_sig + (b"\x00" * (info["pgsz"] - 256))
+    expected_full_sha = compute_full_sha256_with_zero_pad(patched_payload, info["total_size"])
+
+    gz_path, _ = backup_paths(slot)
+    try:
+        actual_sha = write_boot_prefix_and_verify(dev_path, patched_payload, info["total_size"], expected_full_sha)
+    except Exception as write_err:
+        # Emergency rollback to verified stock backup BEFORE returning
+        with gzip.open(gz_path, "rb") as gf:
+            stock_payload = gf.read()
+        write_boot_prefix_and_verify(dev_path, stock_payload, info["total_size"], bkp["stock_full_sha256"])
+        raise RuntimeError(f"Write verification failed ({write_err}); rolled back {dev_path} to stock!") from write_err
+
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(ENABLED_FLAG, "w") as f:
+        f.write("1\n")
+    invalidate_boot_cache()
+
+    load_res = cmd_load(dev_path)
+    return {
+        "ok": True,
+        "action": "enabled",
+        "active_slot": f"_{slot}",
+        "boot_partition": dev_path,
+        "sig_enforce_kernel_offset": f"0x{info['sig_enforce_koff']:x}",
+        "disk_kernel_release": target_uts_rel,
+        "disk_full_sha256": actual_sha,
+        "stock_full_sha256": bkp["stock_full_sha256"],
+        "reboot_required": (
+            read_text_first("/sys/module/module/parameters/sig_enforce", "Y") != "N"
+            or uname_r != target_uts_rel
+        ),
+        "load": load_res,
+    }
+
+
+def cmd_disable() -> dict:
+    slot, part_name, dev_path = detect_active_boot_partition()
+    info = inspect_boot_device(dev_path)
+    bkp = verify_saved_backup(slot)
+
+    if info["sig_enforce_val"] == 1 and info["uts_release"] == info["vermagic_release"] and info["sig_valid"]:
+        if os.path.exists(ENABLED_FLAG):
+            os.unlink(ENABLED_FLAG)
+        return {
+            "ok": True,
+            "action": "already_stock",
+            "active_slot": f"_{slot}",
+            "boot_partition": dev_path,
+            "disk_kernel_release": info["uts_release"],
+            "disk_full_sha256": info["full_sha256"],
+        }
+
+    if bkp is not None:
+        gz_path, _ = backup_paths(slot)
+        with gzip.open(gz_path, "rb") as gf:
+            stock_payload = gf.read()
+        expected_stock_full = bkp["stock_full_sha256"]
+    else:
+        # Deterministic fallback reconstruction: flip sig_enforce 0x00 -> 0x01, restore uts_release, and re-sign
+        restored_body = bytearray(info["body"])
+        restored_body[info["sig_enforce_boff"]] = 1
+        uts_boff = info["uts_rel_boff"]
+        restored_body[uts_boff : uts_boff + 65] = info["vermagic_release"].encode("ascii").ljust(65, b"\x00")
+        restored_sig = avble_sign_digest(hashlib.sha256(restored_body).digest())
+        stock_payload = bytes(restored_body) + restored_sig + (b"\x00" * (info["pgsz"] - 256))
+        expected_stock_full = compute_full_sha256_with_zero_pad(stock_payload, info["total_size"])
+
+    actual_sha = write_boot_prefix_and_verify(dev_path, stock_payload, info["total_size"], expected_stock_full)
+    if os.path.exists(ENABLED_FLAG):
+        os.unlink(ENABLED_FLAG)
+    invalidate_boot_cache()
+
+    return {
+        "ok": True,
+        "action": "restored_stock",
+        "active_slot": f"_{slot}",
+        "boot_partition": dev_path,
+        "disk_kernel_release": info["vermagic_release"],
+        "disk_full_sha256": actual_sha,
+    }
+
+
+def parse_lsmod_detailed(builtin_names: set, user_names: set) -> list:
+    rows = []
+    for ln in read_text_first("/proc/modules", "").splitlines():
+        parts = ln.split()
+        if len(parts) < 4:
+            continue
+        name = parts[0]
+        size = int(parts[1]) if parts[1].isdigit() else 0
+        refcnt = int(parts[2]) if parts[2].isdigit() else 0
+        used_raw = parts[3].strip(",")
+        used_by = [u for u in used_raw.split(",") if u and u != "-"]
+        state = parts[4] if len(parts) > 4 else "Live"
+        norm = name.replace("-", "_")
+        if norm in user_names:
+            cat = "user_ext"
+        elif norm in builtin_names:
+            cat = "builtin_ext"
+        else:
+            cat = "stock"
+        rows.append({
+            "name": name,
+            "size": size,
+            "refcnt": refcnt,
+            "used_by": used_by,
+            "state": state,
+            "category": cat,
+            "unloadable": (cat != "stock" and norm not in PROTECTED_STOCK_MODULES and refcnt == 0),
+        })
+    rows.sort(key=lambda r: (0 if r["category"] == "user_ext" else (1 if r["category"] == "builtin_ext" else 2), r["name"]))
+    return rows
+
+
+def cmd_full_status() -> dict:
+    uname_r = os.uname().release
+    live_sig = read_text_first("/sys/module/module/parameters/sig_enforce", "unknown")
+    slot, part_name, dev_path = detect_active_boot_partition()
+    b_info = inspect_boot_device_cached(dev_path)
+    bkp = verify_saved_backup(slot)
+    disabled_set = get_disabled_kmods()
+
+    loaded_ref = {}
+    for ln in read_text_first("/proc/modules", "").splitlines():
+        p = ln.split()
+        if len(p) >= 3:
+            loaded_ref[p[0].replace("-", "_")] = int(p[2]) if p[2].isdigit() else 0
+
+    managed = []
+    builtin_mod_names = set()
+    user_mod_names = set()
+
+    for fname in DEFAULT_MODULES:
+        p = os.path.join(BUILTIN_KMOD_DIR, fname)
+        if not os.path.isfile(p):
+            continue
+        raw = open(p, "rb").read()
+        mi = parse_ko_modinfo_light(raw)
+        mname = (mi.get("name") or fname[:-3]).replace("-", "_")
+        builtin_mod_names.add(mname)
+        managed.append({
+            "filename": fname,
+            "name": mname,
+            "source": "builtin",
+            "size": len(raw),
+            "description": mi.get("description", ""),
+            "license": mi.get("license", "GPL"),
+            "depends": mi.get("depends", ""),
+            "vermagic": mi.get("vermagic", ""),
+            "auto_load": (fname not in disabled_set),
+            "loaded": (mname in loaded_ref),
+            "refcnt": loaded_ref.get(mname, 0),
+        })
+
+    if os.path.isdir(USER_EXTRA_KMOD_DIR):
+        for fname in sorted(os.listdir(USER_EXTRA_KMOD_DIR)):
+            if fname.startswith(".") or not fname.endswith(".ko"):
+                continue
+            p = os.path.join(USER_EXTRA_KMOD_DIR, fname)
+            if not os.path.isfile(p):
+                continue
+            raw = open(p, "rb").read()
+            mi = parse_ko_modinfo_light(raw)
+            mname = (mi.get("name") or fname[:-3]).replace("-", "_")
+            user_mod_names.add(mname)
+            managed.append({
+                "filename": fname,
+                "name": mname,
+                "source": "user",
+                "size": len(raw),
+                "description": mi.get("description", ""),
+                "license": mi.get("license", ""),
+                "depends": mi.get("depends", ""),
+                "vermagic": mi.get("vermagic", ""),
+                "auto_load": (fname not in disabled_set),
+                "loaded": (mname in loaded_ref),
+                "refcnt": loaded_ref.get(mname, 0),
+            })
+
+    lsmod_rows = parse_lsmod_detailed(builtin_mod_names, user_mod_names)
+    avail_cc = read_text_first("/proc/sys/net/ipv4/tcp_available_congestion_control", "").split()
+    cur_cc = read_text_first("/proc/sys/net/ipv4/tcp_congestion_control", "")
+
+    return {
+        "ok": True,
+        "kernel": uname_r,
+        "active_slot": f"_{slot}",
+        "inactive_backup_slot": "_a" if slot == "b" else "_b",
+        "boot_partition": dev_path,
+        "part_name": part_name,
+        "live_sig_enforce": live_sig,
+        "live_unlocked": (live_sig == "N"),
+        "disk_sig_enforce": b_info["sig_enforce_val"],
+        "disk_unlocked": (b_info["sig_enforce_val"] == 0),
+        "disk_kernel_release": b_info["uts_release"],
+        "disk_vermagic_release": b_info["vermagic_release"],
+        "disk_avble_sig_valid": b_info["sig_valid"],
+        "disk_full_sha256": b_info["full_sha256"],
+        "sig_enforce_kernel_offset": f"0x{b_info['sig_enforce_koff']:x}",
+        "stock_backup_verified": bkp is not None,
+        "stock_full_sha256": bkp.get("stock_full_sha256") if bkp else None,
+        "reboot_pending": (
+            (b_info["sig_enforce_val"] == 0) != (live_sig == "N")
+            or uname_r != b_info["uts_release"]
+        ),
+        "bbr_enabled": (not os.path.exists(BBR_DISABLED_FLAG)),
+        "bbr_active": (cur_cc == "bbr"),
+        "available_cc": avail_cc,
+        "tcp_congestion_control": cur_cc,
+        "default_qdisc": read_text_first("/proc/sys/net/core/default_qdisc", ""),
+        "sdk_ready": os.path.isfile("/sys/kernel/kheaders.tar.xz") and os.path.isfile("/proc/config.gz"),
+        "managed_modules": managed,
+        "lsmod": lsmod_rows,
+    }
+
+
+def cmd_set_bbr(enable_flag: str) -> dict:
+    en = str(enable_flag).lower() in ("1", "true", "on", "yes")
+    os.makedirs(STATE_DIR, exist_ok=True)
+    if en:
+        if os.path.exists(BBR_DISABLED_FLAG):
+            os.unlink(BBR_DISABLED_FLAG)
+        disabled_set = get_disabled_kmods()
+        if "tcp_bbr.ko" in disabled_set:
+            disabled_set.discard("tcp_bbr.ko")
+            save_disabled_kmods(disabled_set)
+        if read_text_first("/sys/module/module/parameters/sig_enforce", "Y") == "N":
+            cmd_load()
+        apply_bbr_sysctl()
+    else:
+        with open(BBR_DISABLED_FLAG, "w") as f:
+            f.write("1\n")
+        avail = read_text_first("/proc/sys/net/ipv4/tcp_available_congestion_control", "").split()
+        fb_cc = "cubic" if "cubic" in avail else (avail[0] if avail else "reno")
+        subprocess.run(["sysctl", "-w", "net.core.default_qdisc=fq_codel"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["sysctl", "-w", f"net.ipv4.tcp_congestion_control={fb_cc}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    return {
+        "ok": True,
+        "bbr_enabled": (not os.path.exists(BBR_DISABLED_FLAG)),
+        "tcp_congestion_control": read_text_first("/proc/sys/net/ipv4/tcp_congestion_control", ""),
+        "default_qdisc": read_text_first("/proc/sys/net/core/default_qdisc", ""),
+    }
+
+
+def _build_full_crc_map_with_installed(dev_path: str):
+    with open(dev_path, "rb") as f:
+        hdr = f.read(4096)
+        meta = parse_boot_v2_header(hdr)
+        f.seek(meta["pgsz"])
+        kimg = f.read(meta["ksz"])
+    _, _, vermagic_rel = locate_uts_and_vermagic_in_kernel(kimg)
+    crc_map = extract_kernel_crc_map(kimg)
+    for d in (BUILTIN_KMOD_DIR, USER_EXTRA_KMOD_DIR):
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            if fn.startswith(".") or not fn.endswith(".ko"):
+                continue
+            try:
+                raw = open(os.path.join(d, fn), "rb").read()
+                _, exp_crcs, _ = inspect_and_adapt_ko(raw, vermagic_rel, crc_map)
+                crc_map.update(exp_crcs)
+            except Exception:
+                pass
+    return crc_map, vermagic_rel
+
+
+def cmd_install_ko(src_path: str, orig_name: str = "") -> dict:
+    try:
+        if not os.path.isfile(src_path):
+            raise RuntimeError(f"上传文件不存在: {src_path}")
+        raw_name = os.path.basename(orig_name or src_path).strip()
+        if not raw_name.endswith(".ko"):
+            raw_name += ".ko"
+        safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", raw_name)
+        if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.-]*\.ko$", safe_name):
+            raise RuntimeError(f"非法模块文件名: {raw_name}")
+        if safe_name in DEFAULT_MODULES:
+            raise RuntimeError(f"{safe_name} 属于系统内置扩展模块，无需重复上传")
+
+        with open(src_path, "rb") as f:
+            raw_bytes = f.read()
+        if len(raw_bytes) < 256 or len(raw_bytes) > 16 * 1024 * 1024:
+            raise RuntimeError(f"模块体积异常 ({len(raw_bytes)} 字节)")
+
+        _, _, dev_path = detect_active_boot_partition()
+        crc_map, vermagic_rel = _build_full_crc_map_with_installed(dev_path)
+
+        # Full 4-stage KABI + struct module (0x3c0) + 100% symbol CRC validation!
+        adapted, _, mod_name = inspect_and_adapt_ko(raw_bytes, vermagic_rel, crc_map)
+        norm_mod = (mod_name or safe_name[:-3]).replace("-", "_")
+        if norm_mod in PROTECTED_STOCK_MODULES:
+            raise RuntimeError(f"禁止覆盖高通/中兴原厂核心驱动模块: {norm_mod}")
+
+        os.makedirs(USER_EXTRA_KMOD_DIR, exist_ok=True)
+        dst_perm = os.path.join(USER_EXTRA_KMOD_DIR, safe_name)
+        tmp_perm = dst_perm + ".tmp"
+        with open(tmp_perm, "wb") as out_f:
+            out_f.write(adapted)
+            out_f.flush()
+            os.fsync(out_f.fileno())
+        os.replace(tmp_perm, dst_perm)
+
+        disabled_set = get_disabled_kmods()
+        if safe_name in disabled_set:
+            disabled_set.discard(safe_name)
+            save_disabled_kmods(disabled_set)
+
+        loaded_live = False
+        insmod_msg = "已保存至持久化目录，将在启用外部模块支持并重启后自动加载"
+        if read_text_first("/sys/module/module/parameters/sig_enforce", "Y") == "N":
+            uname_r = os.uname().release
+            run_dir = os.path.join(RUNTIME_KMOD_BASE, uname_r)
+            os.makedirs(run_dir, exist_ok=True)
+            run_ko = os.path.join(run_dir, safe_name)
+            with open(run_ko, "wb") as rf:
+                rf.write(adapted)
+            if norm_mod in get_loaded_modules():
+                subprocess.run(["rmmod", norm_mod], capture_output=True, text=True)
+            if norm_mod not in get_loaded_modules():
+                r = subprocess.run(["insmod", run_ko], capture_output=True, text=True)
+                if r.returncode != 0:
+                    raise RuntimeError(f"符号 CRC 校验通过，但内核加载返回错误: {(r.stderr or r.stdout or str(r.returncode)).strip()}")
+            loaded_live = True
+            insmod_msg = "已通过内核 ABI 与符号 CRC 校验并完成加载"
+
+        return {
+            "ok": True,
+            "filename": safe_name,
+            "module": norm_mod,
+            "size": len(adapted),
+            "loaded": loaded_live,
+            "message": insmod_msg,
+        }
+    finally:
+        if src_path.startswith("/tmp/.u60-kmod-upload") and os.path.exists(src_path):
+            try:
+                os.unlink(src_path)
+            except OSError:
+                pass
+
+
+def cmd_toggle_ko(fname: str, enable_flag: str) -> dict:
+    safe_name = os.path.basename(fname)
+    en = str(enable_flag).lower() in ("1", "true", "on", "yes")
+    p_user = os.path.join(USER_EXTRA_KMOD_DIR, safe_name)
+    p_built = os.path.join(BUILTIN_KMOD_DIR, safe_name)
+    target = p_user if os.path.isfile(p_user) else (p_built if os.path.isfile(p_built) else None)
+    if not target:
+        raise RuntimeError(f"未找到模块文件: {safe_name}")
+
+    mi = parse_ko_modinfo_light(open(target, "rb").read())
+    norm_mod = (mi.get("name") or safe_name[:-3]).replace("-", "_")
+
+    disabled_set = get_disabled_kmods()
+    if en:
+        disabled_set.discard(safe_name)
+        save_disabled_kmods(disabled_set)
+        if read_text_first("/sys/module/module/parameters/sig_enforce", "Y") == "N":
+            cmd_load()
+    else:
+        disabled_set.add(safe_name)
+        save_disabled_kmods(disabled_set)
+        if safe_name == "tcp_bbr.ko":
+            cmd_set_bbr("0")
+        if norm_mod in get_loaded_modules() and norm_mod not in PROTECTED_STOCK_MODULES:
+            subprocess.run(["rmmod", norm_mod], capture_output=True, text=True)
+
+    return {
+        "ok": True,
+        "filename": safe_name,
+        "module": norm_mod,
+        "auto_load": en,
+        "loaded": (norm_mod in get_loaded_modules()),
+    }
+
+
+def cmd_unload_ko(mod_name: str) -> dict:
+    norm = re.sub(r"[^A-Za-z0-9_]", "_", mod_name.strip())
+    if not norm or norm in PROTECTED_STOCK_MODULES:
+        raise RuntimeError(f"禁止卸载原厂核心硬件驱动模块: {mod_name}")
+    allowed = {m[:-3].replace("-", "_") for m in DEFAULT_MODULES}
+    if os.path.isdir(USER_EXTRA_KMOD_DIR):
+        for fn in os.listdir(USER_EXTRA_KMOD_DIR):
+            if fn.endswith(".ko") and not fn.startswith("."):
+                mi = parse_ko_modinfo_light(open(os.path.join(USER_EXTRA_KMOD_DIR, fn), "rb").read())
+                allowed.add((mi.get("name") or fn[:-3]).replace("-", "_"))
+                allowed.add(fn[:-3].replace("-", "_"))
+    if norm not in allowed:
+        raise RuntimeError(f"安全限制：仅允许卸载内置扩展或用户自定义模块 ({mod_name})")
+    if norm not in get_loaded_modules():
+        return {"ok": True, "module": norm, "unloaded": True}
+    if norm == "tcp_bbr" and read_text_first("/proc/sys/net/ipv4/tcp_congestion_control", "") == "bbr":
+        cmd_set_bbr("0")
+    r = subprocess.run(["rmmod", norm], capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(f"卸载 {norm} 失败（可能正在被占用）: {(r.stderr or r.stdout or str(r.returncode)).strip()}")
+    return {"ok": True, "module": norm, "unloaded": True}
+
+
+def cmd_remove_ko(fname: str) -> dict:
+    safe_name = os.path.basename(fname)
+    p_user = os.path.join(USER_EXTRA_KMOD_DIR, safe_name)
+    if not os.path.isfile(p_user):
+        raise RuntimeError(f"仅允许删除用户上传的自定义模块: {safe_name}")
+    mi = parse_ko_modinfo_light(open(p_user, "rb").read())
+    norm_mod = (mi.get("name") or safe_name[:-3]).replace("-", "_")
+    if norm_mod in get_loaded_modules() and norm_mod not in PROTECTED_STOCK_MODULES:
+        r = subprocess.run(["rmmod", norm_mod], capture_output=True, text=True)
+        if r.returncode != 0:
+            raise RuntimeError(f"模块 {norm_mod} 当前正在被内核引用，无法卸载删除，请先解除引用或关闭自启后重启")
+
+    os.unlink(p_user)
+    uname_r = os.uname().release
+    run_p = os.path.join(RUNTIME_KMOD_BASE, uname_r, safe_name)
+    if os.path.exists(run_p):
+        try:
+            os.unlink(run_p)
+        except OSError:
+            pass
+    disabled_set = get_disabled_kmods()
+    if safe_name in disabled_set:
+        disabled_set.discard(safe_name)
+        save_disabled_kmods(disabled_set)
+    return {"ok": True, "removed": safe_name, "module": norm_mod}
+
+
+SDK_BUILD_SH = """#!/usr/bin/env bash
+# ZTE U60 Pro (MU5250 / SDX75 5.15-perf) Automated External .ko Module Builder
+# Usage (on Ubuntu/Debian Linux, WSL2, or Docker):
+#   ./build-kmod.sh /path/to/your-module-dir
+set -euo pipefail
+
+SDK_ROOT="$(cd "$(dirname "$0")" && pwd)"
+MOD_SRC="${1:-$SDK_ROOT/example}"
+MOD_SRC="$(cd "$MOD_SRC" && pwd)"
+KVER="__VERMAGIC_REL__"
+LINUX_BASE="5.15.194"
+
+if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+  echo "[INFO] Installing Clang/LLD & Kbuild dependencies..."
+  sudo apt-get update && sudo apt-get install -y clang lld llvm bison flex libelf-dev libssl-dev bc xz-utils curl make
+fi
+
+WORK="$SDK_ROOT/.sdk-build"
+mkdir -p "$WORK"
+cd "$WORK"
+
+if [ ! -d "sdk" ]; then
+  echo "[1/3] Fetching Linux $LINUX_BASE Kbuild scripts skeleton..."
+  if [ ! -f "linux-$LINUX_BASE.tar.xz" ]; then
+    curl -fL --retry 3 -o "linux-$LINUX_BASE.tar.xz" "https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-$LINUX_BASE.tar.xz"
+  fi
+  [ -d "linux-$LINUX_BASE" ] || tar -xf "linux-$LINUX_BASE.tar.xz"
+  make -C "linux-$LINUX_BASE" ARCH=arm64 LLVM=1 defconfig >/dev/null
+  make -C "linux-$LINUX_BASE" ARCH=arm64 LLVM=1 modules_prepare -j"$(nproc)" >/dev/null
+
+  echo "[2/3] Overlaying exact U60 Pro device kheaders ($KVER) & 17,000+ symbol Module.symvers..."
+  mkdir -p sdk/arch/arm64 sdk/include/config
+  cp -a "linux-$LINUX_BASE/Makefile" "linux-$LINUX_BASE/Kbuild" sdk/
+  cp -a "linux-$LINUX_BASE/scripts" "linux-$LINUX_BASE/tools" sdk/
+  cp -a "linux-$LINUX_BASE/arch/arm64/Makefile" sdk/arch/arm64/
+  (cd sdk/scripts/genksyms && flex -o lex.lex.c lex.l && bison -t -d -o parse.tab.c parse.y 2>/dev/null && clang -O2 -I. -o genksyms genksyms.c parse.tab.c lex.lex.c)
+
+  tar -xf "$SDK_ROOT/kheaders.tar.xz" -C sdk
+  gzip -dc "$SDK_ROOT/config.gz" > sdk/.config
+  sed -i "s/^CONFIG_MODULE_SIG_ALL=y/# CONFIG_MODULE_SIG_ALL is not set/" sdk/.config
+  sed -i "s/^CONFIG_LTO_CLANG_THIN=y/# CONFIG_LTO_CLANG_THIN is not set/" sdk/.config
+  sed -i "s/^CONFIG_LTO_CLANG=y/# CONFIG_LTO_CLANG is not set/" sdk/.config
+  sed -i "/CONFIG_CC_HAS_AUTO_VAR_INIT_ZERO_ENABLER/d" sdk/.config
+
+  grep -E "^CONFIG_" sdk/.config > sdk/include/config/auto.conf
+  printf "deps_config :=\\n\\ninclude/config/auto.conf: ;\\n" > sdk/include/config/auto.conf.cmd
+  echo "$KVER" > sdk/include/config/kernel.release
+  cp -f "$SDK_ROOT/Module.symvers" sdk/Module.symvers
+
+  (cd sdk && clang -E -nostdinc \\
+    -I./arch/arm64/include -I./arch/arm64/include/generated \\
+    -I./include -I./arch/arm64/include/uapi \\
+    -I./arch/arm64/include/generated/uapi -I./include/uapi \\
+    -I./include/generated/uapi -include ./include/linux/kconfig.h \\
+    -D__KERNEL__ -mlittle-endian -P -D__ASSEMBLY__ -DLINKER_SCRIPT \\
+    -o scripts/module.lds scripts/module.lds.S)
+
+  touch sdk/.config
+  sleep 1
+  touch sdk/include/config/auto.conf sdk/include/config/auto.conf.cmd sdk/include/config/kernel.release \\
+        sdk/include/generated/autoconf.h sdk/include/generated/asm-offsets.h sdk/include/generated/bounds.h \\
+        sdk/scripts/module.lds
+fi
+
+CROSS_ARGS=()
+if [ "$(uname -m)" != "aarch64" ] && [ "$(uname -m)" != "arm64" ]; then
+  CROSS_ARGS=("CROSS_COMPILE=aarch64-linux-gnu-")
+fi
+
+echo "[3/3] Compiling external .ko module(s) in $MOD_SRC..."
+make -C "$WORK/sdk" ARCH=arm64 LLVM=1 "${CROSS_ARGS[@]}" M="$MOD_SRC" modules -j"$(nproc)"
+llvm-strip --strip-debug "$MOD_SRC"/*.ko
+echo "[OK] Built U60 Pro compatible module(s):"
+ls -lh "$MOD_SRC"/*.ko
+"""
+
+SDK_EXAMPLE_C = """// SPDX-License-Identifier: GPL-2.0
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/module.h>
+
+static int __init hello_u60_init(void)
+{
+    pr_info("u60_demo: Hello from custom external .ko on ZTE U60 Pro!\\n");
+    return 0;
+}
+
+static void __exit hello_u60_exit(void)
+{
+    pr_info("u60_demo: Unloaded custom external .ko cleanly.\\n");
+}
+
+module_init(hello_u60_init);
+module_exit(hello_u60_exit);
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("Sample out-of-tree kernel module for ZTE U60 Pro");
+"""
+
+
+def cmd_export_sdk() -> dict:
+    if not os.path.isfile("/sys/kernel/kheaders.tar.xz") or not os.path.isfile("/proc/config.gz"):
+        raise RuntimeError("当前内核缺少 /sys/kernel/kheaders.tar.xz 或 /proc/config.gz")
+
+    _, _, dev_path = detect_active_boot_partition()
+    with open(dev_path, "rb") as f:
+        hdr = f.read(4096)
+        meta = parse_boot_v2_header(hdr)
+        f.seek(meta["pgsz"])
+        kimg = f.read(meta["ksz"])
+
+    _, _, vermagic_rel = locate_uts_and_vermagic_in_kernel(kimg)
+    entries = extract_kernel_symvers_entries(kimg)
+    symvers_bytes = "".join(
+        f"0x{crc:08x}\t{sname}\tvmlinux\t{exp}\t{ns}\n"
+        for sname, crc, exp, ns in entries
+    ).encode("ascii")
+
+    top = f"u60pro-kmod-sdk-{vermagic_rel}"
+    tmp_tar = SDK_EXPORT_TAR + ".tmp"
+
+    def add_mem(tf, rel_name, data_bytes, mode=0o644):
+        ti = tarfile.TarInfo(name=f"{top}/{rel_name}")
+        ti.size = len(data_bytes)
+        ti.mode = mode
+        ti.mtime = int(time.time())
+        tf.addfile(ti, io.BytesIO(data_bytes))
+
+    with tarfile.open(tmp_tar, "w:gz", compresslevel=6) as tf:
+        with open("/sys/kernel/kheaders.tar.xz", "rb") as kh:
+            add_mem(tf, "kheaders.tar.xz", kh.read(), 0o644)
+        with open("/proc/config.gz", "rb") as cg:
+            add_mem(tf, "config.gz", cg.read(), 0o644)
+        add_mem(tf, "Module.symvers", symvers_bytes, 0o644)
+        add_mem(tf, "build-kmod.sh", SDK_BUILD_SH.replace("__VERMAGIC_REL__", vermagic_rel).encode("utf-8"), 0o755)
+        add_mem(tf, "example/hello_u60.c", SDK_EXAMPLE_C.encode("utf-8"), 0o644)
+        add_mem(tf, "example/Makefile", b"obj-m += hello_u60.o\n", 0o644)
+
+    os.replace(tmp_tar, SDK_EXPORT_TAR)
+    return {
+        "ok": True,
+        "path": SDK_EXPORT_TAR,
+        "filename": f"{top}.tar.gz",
+        "size": os.path.getsize(SDK_EXPORT_TAR),
+        "symbols": len(entries),
+        "vermagic_release": vermagic_rel,
+    }
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) > 1 else "status"
+    os.makedirs("/tmp", exist_ok=True)
+    lock_fd = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        if action == "status":
+            res = cmd_status()
+        elif action == "full-status":
+            res = cmd_full_status()
+        elif action == "enable":
+            res = cmd_enable()
+        elif action == "disable":
+            res = cmd_disable()
+        elif action == "load":
+            res = cmd_load()
+        elif action == "set-bbr":
+            res = cmd_set_bbr(sys.argv[2] if len(sys.argv) > 2 else "1")
+        elif action == "install-ko":
+            if len(sys.argv) < 3:
+                raise RuntimeError("缺少上传模块路径参数")
+            res = cmd_install_ko(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
+        elif action == "toggle-ko":
+            if len(sys.argv) < 4:
+                raise RuntimeError("缺少模块名或开关参数")
+            res = cmd_toggle_ko(sys.argv[2], sys.argv[3])
+        elif action == "unload-ko":
+            if len(sys.argv) < 3:
+                raise RuntimeError("缺少模块名称参数")
+            res = cmd_unload_ko(sys.argv[2])
+        elif action == "remove-ko":
+            if len(sys.argv) < 3:
+                raise RuntimeError("缺少模块文件名参数")
+            res = cmd_remove_ko(sys.argv[2])
+        elif action == "export-sdk":
+            res = cmd_export_sdk()
+        else:
+            print(
+                f"Usage: {sys.argv[0]} {{status|full-status|enable|disable|load|set-bbr|install-ko|toggle-ko|unload-ko|remove-ko|export-sdk}}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        sys.exit(0 if res.get("ok") else 1)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+        sys.exit(1)
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            lock_fd.close()
+        except Exception:
+            pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Launcher + 90s Auto-Fallback Watchdog for ZTE U60 Pro (B31) OpenWrt 25.12.6 Single-Userspace
 set -u
+umask 022
 
 CUSTOM_BASE="/data/openwrt-custom"
 ROOTFS="$CUSTOM_BASE/current"
@@ -64,8 +65,13 @@ fallback_to_stock() {
 			[ "$_dp/root" -ef "$ROOTFS" ] 2>/dev/null || continue
 			_dpid="${_dp#/proc/}"
 			_dcmd="$(tr '\0' ' ' < "$_dp/cmdline" 2>/dev/null || :)"
-			printf '  %s %s\n' "$_dpid" "${_dcmd:-<kernel>}"
+			_dwch="$(cat "$_dp/wchan" 2>/dev/null || :)"
+			printf '  %s [wchan=%s] %s\n' "$_dpid" "${_dwch:-?}" "${_dcmd:-<kernel>}"
 		done
+		echo "--- rootfs & runtime dir permissions ---"
+		ls -ld /data "$CUSTOM_BASE" "$CUSTOM_BASE/versions" "$ROOTFS" "$ROOTFS/tmp" "$ROOTFS/tmp/run" "$ROOTFS/tmp/run/ubus" "$ROOTFS/var" 2>&1 || :
+		echo "--- kernel dmesg (procd / ubus / hotplug / u60 / avc) ---"
+		dmesg 2>/dev/null | grep -iE "procd|ubus|hotplug|u60|avc:" | tail -n 80 || :
 		echo "--- tail boot.log ---"
 		tail -n 80 "$STATE_DIR/boot.log" 2>/dev/null || :
 		echo "--- tail procd-console.log ---"
@@ -161,9 +167,10 @@ killall urngd 2>/dev/null || :
 #    CRITICAL: btpower.ko binds soc:bt_wcn7850 so all 5 WCN7851 RPMh regulators
 #    (smpb2/smpb4/smpb7/ldob15/ldob6) reach state_synced=1 for deep AOSS/CXSD/DDR sleep!
 KREL="$(uname -r 2>/dev/null || echo 5.15-perf)"
+KREL_BASE="${KREL%-patched}"
 insmod_ko() {
 	_ko="$1"
-	for _cand in "/lib/modules/$_ko" "/lib/modules/bt/$_ko" "/lib/modules/5.15-perf/$_ko" "/lib/modules/$KREL/$_ko" "/lib/modules/5.15-perf/extra/$_ko" "/lib/modules/$KREL/extra/$_ko"; do
+	for _cand in "/lib/modules/$_ko" "/lib/modules/bt/$_ko" "/lib/modules/5.15-perf/$_ko" "/lib/modules/$KREL/$_ko" "/lib/modules/$KREL_BASE/$_ko" "/lib/modules/5.15-perf/extra/$_ko" "/lib/modules/$KREL/extra/$_ko" "/lib/modules/$KREL_BASE/extra/$_ko"; do
 		if [ -f "$_cand" ]; then
 			insmod "$_cand" 2>/dev/null || :
 			return 0
@@ -548,14 +555,18 @@ fi
 klog "Starting OpenWrt 25.12.6 procd from $ROOTFS"
 "$UNSHARE_BIN" --mount --propagation private -- /bin/sh -c '
 	set -eu
+	umask 022
 	R="'"$ROOTFS"'"
+	chmod 0755 "$R" 2>/dev/null || :
 	mount --bind "$R" "$R"
 	mount -t tmpfs -o mode=1777,nosuid,nodev,noatime,size=256M tmpfs "$R/tmp"
-	mkdir -p "$R/tmp/run" "$R/tmp/lock" "$R/tmp/log" "$R/tmp/state"
+	mkdir -p -m 0755 "$R/tmp/run" "$R/tmp/lock" "$R/tmp/log" "$R/tmp/state"
+	chmod 0755 "$R/tmp/run" "$R/tmp/lock" "$R/tmp/log" "$R/tmp/state" 2>/dev/null || :
 	[ -f /tmp/.u60-usb-ids ] && cp -pf /tmp/.u60-usb-ids "$R/tmp/.u60-usb-ids" 2>/dev/null || :
 	mount --bind /proc "$R/proc"
 	mount --rbind /sys "$R/sys"
 	mount --rbind /dev "$R/dev"
+	chmod 0666 "$R/dev/null" "$R/dev/zero" "$R/dev/random" "$R/dev/urandom" 2>/dev/null || :
 	mount --bind "'"$MIHOMO_DATA"'" "$R/etc/mihomo"
 	mount --bind "'"$OPENCLASH_DATA"'" "$R/etc/openclash"
 	mount --bind "'"$CUSTOM_BASE"'" "$R/data/openwrt-custom"

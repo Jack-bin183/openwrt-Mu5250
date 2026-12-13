@@ -107,9 +107,13 @@ case "$cmd" in
 			"$CUSTOM_BASE/current/lib/ld-musl-aarch64.so.1" --library-path "$CUSTOM_BASE/current/usr/lib:$CUSTOM_BASE/current/lib" \
 				"$CUSTOM_BASE/current/usr/sbin/u60-nas-ctl" reset-all >/dev/null 2>&1 || :
 		fi
-		# Ensure underlying Stock /etc/misc/wifi/WCNSS_qcom_cfg.ini (if not currently bind-mounted) has factory gIPAConfig=0x46d
+		# Ensure underlying Stock /etc/misc/wifi/WCNSS_qcom_cfg.ini (if not currently bind-mounted) has factory gIPAConfig=0x46d across A/B slots
 		if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ]; then
-			for _wini in /zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini /proc/1/root/zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini; do
+			for _wini in \
+				/zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini \
+				/zteoverlay/etc-upper_b/misc/wifi/WCNSS_qcom_cfg.ini \
+				/proc/1/root/zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini \
+				/proc/1/root/zteoverlay/etc-upper_b/misc/wifi/WCNSS_qcom_cfg.ini; do
 				if [ -f "$_wini" ] && grep -q '^gIPAConfig=0$' "$_wini" 2>/dev/null; then
 					cp -f "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" "$_wini" 2>/dev/null || :
 					chmod 0644 "$_wini" 2>/dev/null || :

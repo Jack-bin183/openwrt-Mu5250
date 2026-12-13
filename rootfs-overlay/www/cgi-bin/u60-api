@@ -279,7 +279,9 @@ if (action == 'status') {
 } else if (action == 'sig_warm') {
 	respond(200, sh_json('/usr/bin/u60-ctl signaling warm'));
 } else if (action == 'sig_start') {
-	respond(200, sh_json(`/usr/bin/u60-ctl signaling start ${int(body.duration ?? 60, 10)} ${int(body.limit ?? 2000, 10)}`));
+	let mode = lc(trim('' + (body.mode ?? q.mode ?? 'all')));
+	if (!(mode in ['all', 'nas', 'rrc', 'nr', 'lte'])) mode = 'all';
+	respond(200, sh_json(`/usr/bin/u60-ctl signaling start ${int(body.duration ?? q.duration ?? 60, 10)} ${int(body.limit ?? q.limit ?? 2000, 10)} ${mode}`));
 } else if (action == 'sig_stop') {
 	respond(200, sh_json('/usr/bin/u60-ctl signaling stop'));
 } else if (action == 'sig_list') {
@@ -293,13 +295,24 @@ if (action == 'status') {
 } else if (action == 'sig_clear') {
 	respond(200, sh_json('/usr/bin/u60-ctl signaling clear'));
 } else if (action == 'sig_export') {
+	let fmt = lc(trim('' + (q.format || body.format || 'jsonl')));
+	if (!(fmt in ['jsonl', 'pcap', 'pcapng', 'raw'])) fmt = 'jsonl';
 	let spath = '/tmp/u60-signaling.jsonl';
+	let cleanup_tmp = false;
+	if (fmt != 'raw') {
+		let tmp_exp = `/tmp/.u60-sig-exp-${MY_PID}.${fmt}`;
+		system(`/usr/bin/u60-ctl signaling export ${fmt} > ${sq(tmp_exp)} 2>/dev/null`);
+		spath = tmp_exp;
+		cleanup_tmp = true;
+	}
 	let st = fs.stat(spath);
 	let f = (st && st.type == 'file') ? fs.open(spath, 'r') : null;
 	let total = (f && st) ? st.size : 0;
+	let ctype = (fmt == 'pcap') ? 'application/vnd.tcpdump.pcap' : ((fmt == 'pcapng') ? 'application/x-pcapng' : 'application/x-ndjson; charset=utf-8');
+	let fname = (fmt == 'pcap') ? 'u60-signaling.pcap' : ((fmt == 'pcapng') ? 'u60-signaling.pcapng' : ((fmt == 'raw') ? 'u60-signaling.jsonl' : 'u60-signaling-decoded.jsonl'));
 	print("Status: 200 OK\r\n");
-	print("Content-Type: application/x-ndjson; charset=utf-8\r\n");
-	print("Content-Disposition: attachment; filename=\"u60-signaling.jsonl\"\r\n");
+	print(`Content-Type: ${ctype}\r\n`);
+	print(`Content-Disposition: attachment; filename="${fname}"\r\n`);
 	print(`Content-Length: ${total}\r\n`);
 	print("Cache-Control: no-store\r\n");
 	if (extra_auth_hdr) print(extra_auth_hdr);
@@ -315,6 +328,7 @@ if (action == 'status') {
 		}
 		f.close();
 	}
+	if (cleanup_tmp) fs.unlink(spath);
 	exit(0);
 } else if (action == 'set_sim') {
 	respond(200, sh_json(`/usr/bin/u60-ctl set-sim ${sq(body.slot || '')}`));

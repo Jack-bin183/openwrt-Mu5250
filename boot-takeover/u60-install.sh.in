@@ -9,6 +9,7 @@
 #   - 三重防砖回退：首次单次试运行健康后自动转常驻 + 90 秒看门狗回退 + Reset 复位孔强制回原厂
 # ==============================================================================
 set -eu
+umask 022
 
 # >>>>>> 部署发布时将下方地址替换为您的固件托管直链目录 (末尾不带斜杠) <<<<<<
 DEFAULT_BASE_URL="__DEFAULT_BASE_URL__"
@@ -142,10 +143,16 @@ if [ "$DO_UNINSTALL" = "1" ]; then
 		rm -f "$STATE_DIR/promote_on_healthy" "$STATE_DIR/rollback_on_fail" "$STATE_DIR/cleanup_old_rootfs"
 	fi
 
-	# 1. 还原原厂基带 NV 5280 / Thin_UI / IMS / 锁小区配置及原厂 WCNSS_qcom_cfg.ini
-	if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ] && [ -f "${HOST_ROOT}/zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini" ]; then
-		cp -f "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" "${HOST_ROOT}/zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini" 2>/dev/null || :
-		chmod 0644 "${HOST_ROOT}/zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini" 2>/dev/null || :
+	# 1. 还原原厂基带 NV 5280 / Thin_UI / IMS / 锁小区配置及原厂 WCNSS_qcom_cfg.ini (兼容 A/B 双槽位)
+	if [ -s "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" ]; then
+		for _u_ini in \
+			"${HOST_ROOT}/zteoverlay/etc-upper_a/misc/wifi/WCNSS_qcom_cfg.ini" \
+			"${HOST_ROOT}/zteoverlay/etc-upper_b/misc/wifi/WCNSS_qcom_cfg.ini"; do
+			if [ -f "$_u_ini" ]; then
+				cp -f "$STATE_DIR/WCNSS_qcom_cfg.ini.stock" "$_u_ini" 2>/dev/null || :
+				chmod 0644 "$_u_ini" 2>/dev/null || :
+			fi
+		done
 	fi
 	for _qd in "$CUSTOM_BASE/current/usr/libexec/u60-qmi-diag" "/usr/libexec/u60-qmi-diag"; do
 		if [ -x "$_qd" ] && [ -x "$STOCK_LOADER" ]; then
@@ -163,6 +170,28 @@ if [ "$DO_UNINSTALL" = "1" ]; then
 			ok "基带参数还原完成。"
 			break
 		fi
+	done
+
+	# 1b. 若启用过外部内核模块解锁 (sig_enforce=0)，自动还原活动槽位原厂 boot 分区并做全分区 SHA256 回读校验
+	for _py_cand in \
+		"/usr/bin/python3" \
+		"$CUSTOM_BASE/current/usr/bin/python3"; do
+		for _kc_cand in \
+			"/usr/sbin/u60-kmod-ctl" \
+			"$CUSTOM_BASE/current/usr/sbin/u60-kmod-ctl"; do
+			if [ -x "$_py_cand" ] && [ -f "$_kc_cand" ]; then
+				if [ "$_py_cand" = "$CUSTOM_BASE/current/usr/bin/python3" ] && [ -x "$CUSTOM_BASE/current/lib/ld-musl-aarch64.so.1" ]; then
+					info "正在校验并还原原厂 boot 引导分区..."
+					"$CUSTOM_BASE/current/lib/ld-musl-aarch64.so.1" \
+						--library-path "$CUSTOM_BASE/current/usr/lib:$CUSTOM_BASE/current/lib" \
+						"$_py_cand" "$_kc_cand" disable >/dev/null 2>&1 && ok "已验证并恢复原厂 boot 分区。" || :
+				else
+					info "正在校验并还原原厂 boot 引导分区..."
+					"$_py_cand" "$_kc_cand" disable >/dev/null 2>&1 && ok "已验证并恢复原厂 boot 分区。" || :
+				fi
+				break 2
+			fi
+		done
 	done
 
 	# 2. 解除内存态小屏钩子挂载并还原原厂 /etc/rc.common
@@ -226,12 +255,15 @@ fi
 # 检查原厂签名驱动模块 (兼容 5.15-perf 与 $(uname -r) 目录结构)
 find_stock_ko() {
 	_k="$1"
+	_kbase="${KREL%-patched}"
 	for _p in \
 		"${HOST_ROOT}/lib/modules/$_k" \
 		"${HOST_ROOT}/lib/modules/5.15-perf/$_k" \
 		"${HOST_ROOT}/lib/modules/$KREL/$_k" \
+		"${HOST_ROOT}/lib/modules/$_kbase/$_k" \
 		"${HOST_ROOT}/lib/modules/5.15-perf/extra/$_k" \
-		"${HOST_ROOT}/lib/modules/$KREL/extra/$_k"; do
+		"${HOST_ROOT}/lib/modules/$KREL/extra/$_k" \
+		"${HOST_ROOT}/lib/modules/$_kbase/extra/$_k"; do
 		[ -f "$_p" ] && { printf '%s\n' "$_p"; return 0; }
 	done
 	return 1
@@ -715,6 +747,7 @@ if [ -d "$VER_DIR" ] && ! { [ "$IN_CUSTOM_OPENWRT" = "1" ] && [ / -ef "$VER_DIR"
 	mv "$VER_DIR" "${VER_DIR}.old"
 fi
 mv "$NEW_ROOT" "$VER_DIR"
+chmod 0755 "$CUSTOM_BASE" "$CUSTOM_BASE/versions" "$VER_DIR" 2>/dev/null || :
 ln -sfn "$VER_DIR" "$CUSTOM_BASE/current"
 rm -rf "${VER_DIR}.old" "$STAGE_DIR"
 if [ -n "$_prev" ] && [ "$_prev" != "$VER_DIR" ] && [ -x "$_prev/sbin/procd" ]; then

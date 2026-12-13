@@ -270,6 +270,7 @@ def main():
         sys.exit(f"Refusing to package: {procd_path} is missing the PROCD_SUBREAPER patch!")
 
     new_symlinks = {
+        "etc/rc.d/S18u60-kmods": "../init.d/u60-kmods",
         "etc/rc.d/S22u60-wifi": "../init.d/u60-wifi",
         "etc/rc.d/K20u60-wifi": "../init.d/u60-wifi",
         "etc/rc.d/S25u60-5g": "../init.d/u60-5g",

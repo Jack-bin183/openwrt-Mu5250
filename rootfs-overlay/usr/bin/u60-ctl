@@ -12,6 +12,8 @@ const SCR_SMS_CACHE = '/tmp/u60-scr-sms.json';
 const LOCK_STATE    = '/data/openwrt-custom/state/modem-lock.json';
 const ORIG_IMEI     = '/data/openwrt-custom/state/original-imei.txt';
 const SMS_READ_FILE = '/data/openwrt-custom/state/sms_read.dat';
+const SMS_ARCH_FILE = '/data/openwrt-custom/state/sms-archive.json';
+const SMS_ARCH_LOCK = '/tmp/u60-sms-archive.lock';
 const DISM_FILE     = '/data/openwrt-custom/state/dismissed_notifs.dat';
 const APN_CFG       = '/data/openwrt-custom/state/apn-cfg.json';
 const PLMN_JOB      = '/tmp/u60-plmn-select.json';
@@ -733,17 +735,70 @@ function save_scr_sms_cache(obj) {
 	fs.rename(tmp, SCR_SMS_CACHE);
 }
 
+function load_sms_archive() {
+	let j = safe_json(fs.readfile(SMS_ARCH_FILE), null);
+	if (!j || type(j) != 'object')
+		return { next_seq: 1, messages: [] };
+	let seq = int(j.next_seq || 1, 10);
+	let msgs = (type(j.messages) == 'array') ? j.messages : [];
+	for (let m in msgs) {
+		if (m && type(m.id) == 'string' && substr(m.id, 0, 5) == 'arch:') {
+			let n = int(substr(m.id, 5), 10);
+			if (n >= seq) seq = n + 1;
+		}
+	}
+	return { next_seq: seq, messages: msgs };
+}
+
+function save_sms_archive(arch_obj) {
+	fs.mkdir('/data/openwrt-custom/state');
+	let msgs = arch_obj.messages || [];
+	if (length(msgs) > 300) {
+		sort(msgs, (a, b) => ((b.time || '') > (a.time || '')) ? 1 : (((b.time || '') < (a.time || '')) ? -1 : 0));
+		msgs = slice(msgs, 0, 300);
+		arch_obj.messages = msgs;
+	}
+	let tmp = `${SMS_ARCH_FILE}.tmp.${MY_PID}`;
+	let f = fs.open(tmp, 'w', 0600);
+	if (!f) return false;
+	let payload = sprintf('%J\n', { next_seq: int(arch_obj.next_seq || 1, 10), messages: msgs });
+	let wrote = f.write(payload);
+	let closed = f.close();
+	if (wrote != length(payload) || !closed) {
+		fs.unlink(tmp);
+		return false;
+	}
+	return fs.rename(tmp, SMS_ARCH_FILE) == true;
+}
+
+function sms_fp(m) {
+	return `${m.sender || ''}|${m.time || ''}|${m.text || ''}`;
+}
+
 function collect_sms_list() {
+	let alock = fs.open(SMS_ARCH_LOCK, 'a', 0600);
+	if (alock) alock.lock('x');
+
 	let raw_parts = [];
 	let rj = safe_json(sh('/usr/sbin/u60-nas-ctl sms-list-raw'), {});
-	for (let it in (rj.items || [])) {
-		if (it && it.pdu) {
-			let dec = decode_pdu_full(it.pdu, it.storage || 'nv', int(it.index || 0, 10));
-			if (dec) push(raw_parts, dec);
+	let raw_items = rj.items || [];
+	let nv_raw_indices = [];
+	let decoded_nv_set = {};
+	for (let it in raw_items) {
+		if (!it) continue;
+		let st_type = it.storage || 'nv';
+		let idx_num = int(it.index || 0, 10);
+		if (st_type == 'nv') push(nv_raw_indices, idx_num);
+		if (it.pdu) {
+			let dec = decode_pdu_full(it.pdu, st_type, idx_num);
+			if (dec) {
+				push(raw_parts, dec);
+				if (st_type == 'nv') decoded_nv_set['' + idx_num] = true;
+			}
 		}
 	}
 	let groups = {};
-	let singles = [];
+	let live_msgs = [];
 	for (let pt in raw_parts) {
 		if (pt.part_total > 1 && pt.ref_id >= 0) {
 			let gk = `${pt.sender}_${pt.ref_id}_${pt.part_total}`;
@@ -755,7 +810,7 @@ function collect_sms_list() {
 			pt.ids = [pt.id];
 			pt.complete = true;
 			pt.code = extract_otp_code(pt.text);
-			push(singles, pt);
+			push(live_msgs, pt);
 		}
 	}
 	for (let gk in keys(groups)) {
@@ -767,12 +822,124 @@ function collect_sms_list() {
 		g.base.ids = g.ids;
 		g.base.complete = (length(keys(g.parts)) >= g.base.part_total);
 		g.base.code = extract_otp_code(full_txt);
-		push(singles, g.base);
+		push(live_msgs, g.base);
 	}
-	sort(singles, (a, b) => (b.time > a.time) ? 1 : ((b.time < a.time) ? -1 : (b.index - a.index)));
+
 	let read_arr = load_sms_read_arr();
+	let arch = load_sms_archive();
+	let arch_fps = {};
+	for (let am in arch.messages) {
+		if (am) arch_fps[sms_fp(am)] = am;
+	}
+
+	/* Qualcomm SDX75 WMS NV ("ME") holds only 50 raw PDU fragments total; once 50/50 is reached,
+	 * the baseband rejects all incoming SMS with RP-ERROR (22: Memory Capacity Exceeded).
+	 * Whenever NV raw usage reaches >= 28 slots, losslessly archive the oldest complete NV messages
+	 * to /data/openwrt-custom/state/sms-archive.json first, then free NV slots down to <= 16. */
+	let nv_raw_cnt = length(nv_raw_indices);
+	if (nv_raw_cnt >= 28) {
+		let evict_cands = [];
+		for (let m in live_msgs) {
+			if (!m.complete) continue;
+			let all_nv = (length(m.ids || []) > 0);
+			for (let cid in (m.ids || [])) {
+				if (substr(cid, 0, 3) != 'nv:') all_nv = false;
+			}
+			if (all_nv) push(evict_cands, m);
+		}
+		// Sort oldest-first for FIFO offload
+		sort(evict_cands, (a, b) => (a.time < b.time) ? -1 : ((a.time > b.time) ? 1 : (a.index - b.index)));
+
+		let to_offload = [];
+		let projected = nv_raw_cnt;
+		for (let m in evict_cands) {
+			if (projected <= 16) break;
+			let was_read = is_sms_obj_read(m, read_arr);
+			let fp = sms_fp(m);
+			let entry = arch_fps[fp];
+			if (!entry) {
+				let aid = `arch:${arch.next_seq++}`;
+				entry = {
+					id: aid,
+					ids: [aid],
+					storage: 'arch',
+					index: int(substr(aid, 5), 10),
+					sender: m.sender || '',
+					time: m.time || '',
+					text: m.text || '',
+					code: m.code || extract_otp_code(m.text || ''),
+					complete: true
+				};
+				push(arch.messages, entry);
+				arch_fps[fp] = entry;
+			}
+			if (was_read) {
+				push(read_arr, make_sms_key(entry.id, entry.time));
+				push(read_arr, `sms:${entry.id}`);
+			}
+			push(to_offload, { msg: m, arch_entry: entry });
+			projected -= length(m.ids || []);
+		}
+
+		if (length(to_offload) > 0 && save_sms_archive(arch)) {
+			write_lines_arr(SMS_READ_FILE, read_arr, 384);
+			let offloaded_ids = {};
+			for (let item in to_offload) {
+				let all_del_ok = true;
+				for (let cid in (item.msg.ids || [])) {
+					let p = split(cid, ':');
+					if (length(p) == 2 && p[0] == 'nv') {
+						let dj = safe_json(sh(`/usr/sbin/u60-nas-ctl sms-delete nv '${int(p[1], 10)}'`), {});
+						if (dj.ok === false) all_del_ok = false;
+						else nv_raw_cnt--;
+					}
+				}
+				if (all_del_ok) {
+					offloaded_ids[item.msg.id] = true;
+				}
+			}
+			live_msgs = filter(live_msgs, m => !offloaded_ids[m.id]);
+		}
+
+		// Emergency safety valve: if NV still has >= 38 raw slots occupied by undecodable binary PDUs, free oldest undecoded indices
+		if (nv_raw_cnt >= 38) {
+			sort(nv_raw_indices, (a, b) => a - b);
+			for (let ridx in nv_raw_indices) {
+				if (nv_raw_cnt <= 24) break;
+				if (!decoded_nv_set['' + ridx]) {
+					let dj = safe_json(sh(`/usr/sbin/u60-nas-ctl sms-delete nv '${ridx}'`), {});
+					if (dj.ok !== false) nv_raw_cnt--;
+				}
+			}
+		}
+	}
+
+	let live_fps = {};
+	let singles = [];
+	for (let m in live_msgs) {
+		live_fps[sms_fp(m)] = true;
+		push(singles, m);
+	}
+	for (let am in (arch.messages || [])) {
+		if (!am || live_fps[sms_fp(am)]) continue;
+		push(singles, {
+			id: am.id,
+			ids: [am.id],
+			storage: 'arch',
+			index: int(am.index || 0, 10),
+			sender: am.sender || '',
+			time: am.time || '',
+			text: am.text || '',
+			code: am.code || extract_otp_code(am.text || ''),
+			complete: true
+		});
+	}
+
+	if (alock) alock.close();
+
+	sort(singles, (a, b) => (b.time > a.time) ? 1 : ((b.time < a.time) ? -1 : (b.index - a.index)));
 	let unread_count = annotate_sms_read(singles, read_arr);
-	let res = { ok: true, count: length(singles), unread_count, messages: singles };
+	let res = { ok: true, count: length(singles), unread_count, messages: singles, nv_slots_used: nv_raw_cnt };
 	save_scr_sms_cache(res);
 	return res;
 }
@@ -792,7 +959,7 @@ function parse_sms_target_token(tok, opt_time) {
 		return { id: '0', time: substr(tok, 8) };
 	if (substr(tok, 0, 4) == 'sms:') {
 		let rest = substr(tok, 4);
-		let pm = match(rest, /^((uim|nv):[0-9]+|[0-9]+)(:(.+))?$/);
+		let pm = match(rest, /^((uim|nv|arch):[0-9]+|[0-9]+)(:(.+))?$/);
 		if (pm) return { id: pm[1], time: pm[4] || opt_time || '' };
 	}
 	return { id: tok, time: opt_time || '' };
@@ -923,6 +1090,7 @@ function sig_state() {
 	st.decoder_state = worker.state || 'stopped';
 	st.decoder_warm = worker.state == 'ready';
 	st.decoder_last_error = worker.last_error || '';
+	st.capture_mode = st.capture_mode || 'all';
 	st.capture_ready = st.running && (st.capture_ready ?? (st.reason == 'running'));
 	st.decoder_cache_hits = int(worker.cache_hits || 0, 10);
 	st.decoder_cache_entries = int(worker.cache_entries || 0, 10);
@@ -1051,8 +1219,13 @@ if (cmd == 'signaling') {
 		}
 		let duration_raw = '' + (ARGV[2] ?? '60');
 		let limit_raw = '' + (ARGV[3] ?? '2000');
+		let mode_raw = lc(trim('' + (ARGV[4] ?? 'all')));
 		if (!match(duration_raw, /^[0-9]+$/) || !match(limit_raw, /^[0-9]+$/)) {
 			print('{"ok":false,"error":"invalid_capture_parameters"}\n');
+			exit(1);
+		}
+		if (!(mode_raw in ['all', 'nas', 'rrc', 'nr', 'lte'])) {
+			print('{"ok":false,"error":"invalid_capture_mode"}\n');
 			exit(1);
 		}
 		let duration = int(duration_raw, 10);
@@ -1062,7 +1235,7 @@ if (cmd == 'signaling') {
 			exit(1);
 		}
 		sig_worker_start();
-		spawn_detached(`${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
+		spawn_detached(`U60_SIGNALING_MODE=${mode_raw} ${QMI_DIAG} stream-signaling ${sq(SIG_JSONL)} ${sq(SIG_STATUS)} ${duration} ${max_records}`, SIG_LOG);
 		let started = false;
 		for (let i = 0; i < 80; i++) {
 			sleep(100);
@@ -1117,6 +1290,7 @@ if (cmd == 'signaling') {
 					pci: r.pci, arfcn: r.arfcn, pdu_id: r.pdu_id,
 					length: int(r.length || 0, 10),
 					truncated: r.truncated, declared_payload_len: r.declared_payload_len,
+					source: r.source, nas_encrypted: r.nas_encrypted, nas_decrypted: r.nas_decrypted,
 					diag_observed: r.diag_observed, diag_seq: r.diag_seq, diag_item_len: r.diag_item_len
 				});
 			}
@@ -1132,14 +1306,14 @@ if (cmd == 'signaling') {
 					if (!meta || (r.capture_id && meta.capture_id != r.capture_id)) continue;
 					if (named.names && named.names[key]) r.name = named.names[key];
 					if (named.directions && named.directions[key]) r.direction = named.directions[key];
-					for (let field in ['psi', 'pti', 'cause_code', 'cause_text', 'inferred_name', 'inference_seq', 'inference_delay_ms'])
+					for (let field in ['psi', 'pti', 'cause_code', 'cause_text', 'inferred_name', 'inference_seq', 'inference_delay_ms', 'nas_encrypted', 'nas_decrypted', 'security_header_type', 'security_header_label'])
 						if (meta[field] != null) r[field] = meta[field];
 				}
 			}
 		}
 		print(sprintf('%J\n', {
 			ok: true, items, returned: length(items), total: st.count,
-			running: st.running, decoder_available: st.decoder_available
+			running: st.running, capture_mode: st.capture_mode, decoder_available: st.decoder_available
 		}));
 	} else if (action == 'detail') {
 		let seq_raw = '' + (ARGV[2] || '');
@@ -1206,7 +1380,26 @@ if (cmd == 'signaling') {
 		sig_write_state(cleared);
 		print(sprintf('%J\n', cleared));
 	} else if (action == 'export') {
-		print(fs.readfile(SIG_JSONL) || '');
+		let fmt = lc(trim('' + (ARGV[2] || 'jsonl')));
+		if (fmt == 'pcap' || fmt == 'pcap-b64' || fmt == 'pcapng' || fmt == 'pcapng-b64') {
+			if (fs.access(SIG_PYTHON) && fs.access(SIG_DECODER)) {
+				let flag = '--export-' + fmt;
+				let py_env = fs.access(SIG_RUNTIME) ? `PYTHONPATH=${sq(SIG_RUNTIME)} ` : '';
+				system(`${py_env}PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore ${sq(SIG_PYTHON)} ${sq(SIG_DECODER)} ${flag} ${sq(SIG_JSONL)} 2>/dev/null`);
+			}
+		} else if (fmt == 'raw' || !sig_decoder_ready()) {
+			let f = fs.open(SIG_JSONL, 'r');
+			if (f) {
+				while (true) {
+					let chunk = f.read(16384);
+					if (!chunk || length(chunk) == 0) break;
+					fs.stdout.write(chunk);
+				}
+				f.close();
+			}
+		} else {
+			system(`PYTHONPATH=${sq(SIG_RUNTIME)} PYTHONDONTWRITEBYTECODE=1 PYTHONWARNINGS=ignore ${sq(SIG_PYTHON)} ${sq(SIG_DECODER)} --export-jsonl ${sq(SIG_JSONL)} 2>/dev/null`);
+		}
 	} else {
 		let st = sig_state();
 		print(sprintf('%J\n', st));
@@ -1565,16 +1758,21 @@ if (cmd == 'signaling') {
 	let lte = replace(ARGV[1] || 'keep', /[^0-9,a-zA-Z_-]/g, '');
 	let sa  = replace(ARGV[2] || 'keep', /[^0-9,a-zA-Z_-]/g, '');
 	let nsa = replace(ARGV[3] || 'keep', /[^0-9,a-zA-Z_-]/g, '');
-	let ls = read_lock_state();
-	if (ls.nr_locked || ls.lte_locked) {
-		if (lte != 'keep') ls.orig_lte_bands = lte;
-		if (sa != 'keep')  ls.orig_sa_bands = sa;
-		if (nsa != 'keep') ls.orig_nsa_bands = nsa;
-		write_lock_state(ls);
-	}
 	let out = sh(`/usr/sbin/u60-nas-ctl set-bands '${lte}' '${sa}' '${nsa}'`);
-	trigger_slow_refresh();
-	print((out || '{"ok":false}') + '\n');
+	let jb  = safe_json_obj(out);
+	let okb = !!(jb && jb.ok === true);
+	if (okb) {
+		let ls = read_lock_state();
+		if (ls.nr_locked || ls.lte_locked) {
+			if (lte != 'keep') ls.orig_lte_bands = lte;
+			if (sa != 'keep')  ls.orig_sa_bands = sa;
+			if (nsa != 'keep') ls.orig_nsa_bands = nsa;
+			write_lock_state(ls);
+		}
+		trigger_slow_refresh();
+	}
+	print((out || '{"ok":false,"error":"nas_ctl_no_output"}') + '\n');
+	if (!okb) exit(1);
 } else if (cmd == 'lock-cell') {
 	let rat_in = uc(trim('' + (ARGV[1] || 'NR5G')));
 	let is_lte = (rat_in == 'LTE' || rat_in == '4G');
@@ -1703,66 +1901,117 @@ if (cmd == 'signaling') {
 	let cur_m  = cur_st.modem || {};
 	let r1 = was_lte_locked ? sh(`${QMI_DIAG} unlock-lte`) : '{"ok":true,"rat":"LTE","locked":false}';
 	let r2 = sh(`${QMI_DIAG} unlock-nr`);
+	let j1 = safe_json_obj(r1);
+	let j2 = safe_json_obj(r2);
+	let ok1 = !!(j1 && j1.ok === true);
+	let ok2 = !!(j2 && j2.ok === true);
+	if (!ok1) j1 = (j1 && length(keys(j1)) > 0) ? j1 : { ok: false, rat: 'LTE', error: 'unlock_lte_failed' };
+	if (!ok2) j2 = (j2 && length(keys(j2)) > 0) ? j2 : { ok: false, rat: 'NR5G', error: 'unlock_nr_failed' };
+	let all_ok = (ok1 && ok2);
 	let rest_mode = replace('' + (ls.orig_mode || '5g_4g'), /[^a-z0-9_]/g, '') || '5g_4g';
 	let rest_lte  = clean_band_csv(ls.orig_lte_bands);
 	let rest_sa   = clean_band_csv(ls.orig_sa_bands);
 	let rest_nsa  = clean_band_csv(ls.orig_nsa_bands || ls.orig_sa_bands);
-	write_lock_state({ lte_locked: false, lte_pci: 0, lte_earfcn: 0, nr_locked: false, nr_pci: 0, nr_arfcn: 0, nr_scs: 30, nr_band: 0 });
-	if (!was_lte_locked) {
-		let need_bands = (rest_lte != 'default' && rest_lte != clean_band_csv(cur_m.lte_bands)) || (rest_sa != 'default' && rest_sa != clean_band_csv(cur_m.nr_sa_bands));
-		let need_mode  = (cur_m.mode_pref && cur_m.mode_pref != rest_mode);
-		let post_cmds = '';
-		if (need_bands) post_cmds += `/usr/sbin/u60-nas-ctl set-bands '${rest_lte || 'keep'}' '${rest_sa || 'keep'}' '${rest_nsa || 'keep'}'; `;
-		if (need_mode)  post_cmds += `/usr/sbin/u60-nas-ctl set-mode '${rest_mode}'; `;
-		let allow_sa = (rest_mode != '4g_only' && rest_mode != '5g_nsa') ? 1 : 0;
-		let u_helper = `flock -w 20 /tmp/u60-cell-lock.flock sh -c '${post_cmds}sleep 2; /usr/sbin/u60-modemd --once >/dev/null 2>&1; ` +
-			`if [ "${allow_sa}" = "1" ]; then ` +
-			`  r="$(jsonfilter -i /tmp/u60-state.json -e "@.modem.rat" 2>/dev/null || :)"; ` +
-			`  case "$r" in "5G NSA"|*4G*|*LTE*|""|"无网") ` +
-			`    /etc/init.d/u60-5g stop >/dev/null 2>&1 || :; ` +
-			`    sa_ok=0; i=0; while [ $i -lt 4 ]; do ` +
-			`      sleep 1; i=$((i + 1)); ` +
-			`      ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
-			`      if printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''"; then sa_ok=1; break; fi; ` +
-			`    done; ` +
-			`    if [ "$sa_ok" = "0" ]; then ` +
-			`      /usr/sbin/u60-nas-ctl set-mode 5g_sa >/dev/null 2>&1 || :; ` +
-			`      i=0; while [ $i -lt 4 ]; do ` +
-			`        sleep 1; i=$((i + 1)); ` +
-			`        ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
-			`        printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''" && break; ` +
-			`      done; ` +
-			`      [ "${rest_mode}" != "5g_sa" ] && /usr/sbin/u60-nas-ctl set-mode ${rest_mode} >/dev/null 2>&1 || :; ` +
-			`      sleep 1; ` +
-			`    fi; ` +
-			`    if [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ]; then ` +
-			`      /etc/init.d/u60-5g start >/dev/null 2>&1 || :; sleep 2; ` +
-			`    fi ;; ` +
-			`  esac; ` +
-			`fi; ` +
-			`echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1'`;
-		spawn_detached(u_helper, '/tmp/u60-cell-lock.log');
-	} else {
-		let restore_nas = length(rest_lte) > 0 || length(rest_sa) > 0 ? `/usr/sbin/u60-nas-ctl set-bands '${rest_lte || 'keep'}' '${rest_sa || 'keep'}' '${rest_nsa || 'keep'}'; /usr/sbin/u60-nas-ctl set-mode '${rest_mode}'` : `/usr/sbin/u60-nas-ctl reset-all`;
-		spawn_detached(`/etc/init.d/u60-5g stop >/dev/null 2>&1; ${restore_nas}; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=4'; sleep 1; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1'; sleep 4; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g start >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
+	if (ok1) {
+		ls.lte_locked = false;
+		ls.lte_pci = 0;
+		ls.lte_earfcn = 0;
 	}
-	trigger_slow_refresh();
-	print(sprintf('%J\n', { ok: true, lte: safe_json_obj(r1), nr: safe_json_obj(r2) }));
+	if (ok2) {
+		ls.nr_locked = false;
+		ls.nr_pci = 0;
+		ls.nr_arfcn = 0;
+		ls.nr_scs = 30;
+		ls.nr_band = 0;
+	}
+	write_lock_state(ls);
+	if (all_ok) {
+		if (!was_lte_locked) {
+			let need_bands = (rest_lte != 'default' && rest_lte != clean_band_csv(cur_m.lte_bands)) || (rest_sa != 'default' && rest_sa != clean_band_csv(cur_m.nr_sa_bands));
+			let need_mode  = (cur_m.mode_pref && cur_m.mode_pref != rest_mode);
+			let post_cmds = '';
+			if (need_bands) post_cmds += `/usr/sbin/u60-nas-ctl set-bands '${rest_lte || 'keep'}' '${rest_sa || 'keep'}' '${rest_nsa || 'keep'}'; `;
+			if (need_mode)  post_cmds += `/usr/sbin/u60-nas-ctl set-mode '${rest_mode}'; `;
+			let allow_sa = (rest_mode != '4g_only' && rest_mode != '5g_nsa') ? 1 : 0;
+			let u_helper = `flock -w 20 /tmp/u60-cell-lock.flock sh -c '${post_cmds}sleep 2; /usr/sbin/u60-modemd --once >/dev/null 2>&1; ` +
+				`if [ "${allow_sa}" = "1" ]; then ` +
+				`  r="$(jsonfilter -i /tmp/u60-state.json -e "@.modem.rat" 2>/dev/null || :)"; ` +
+				`  case "$r" in "5G NSA"|*4G*|*LTE*|""|"无网") ` +
+				`    /etc/init.d/u60-5g stop >/dev/null 2>&1 || :; ` +
+				`    sa_ok=0; i=0; while [ $i -lt 4 ]; do ` +
+				`      sleep 1; i=$((i + 1)); ` +
+				`      ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
+				`      if printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''"; then sa_ok=1; break; fi; ` +
+				`    done; ` +
+				`    if [ "$sa_ok" = "0" ]; then ` +
+				`      /usr/sbin/u60-nas-ctl set-mode 5g_sa >/dev/null 2>&1 || :; ` +
+				`      i=0; while [ $i -lt 4 ]; do ` +
+				`        sleep 1; i=$((i + 1)); ` +
+				`        ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
+				`        printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''" && break; ` +
+				`      done; ` +
+				`      [ "${rest_mode}" != "5g_sa" ] && /usr/sbin/u60-nas-ctl set-mode ${rest_mode} >/dev/null 2>&1 || :; ` +
+				`      sleep 1; ` +
+				`    fi; ` +
+				`    if [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ]; then ` +
+				`      /etc/init.d/u60-5g start >/dev/null 2>&1 || :; sleep 2; ` +
+				`    fi ;; ` +
+				`  esac; ` +
+				`fi; ` +
+				`echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1'`;
+			spawn_detached(u_helper, '/tmp/u60-cell-lock.log');
+		} else {
+			let restore_nas = length(rest_lte) > 0 || length(rest_sa) > 0 ? `/usr/sbin/u60-nas-ctl set-bands '${rest_lte || 'keep'}' '${rest_sa || 'keep'}' '${rest_nsa || 'keep'}'; /usr/sbin/u60-nas-ctl set-mode '${rest_mode}'` : `/usr/sbin/u60-nas-ctl reset-all`;
+			spawn_detached(`/etc/init.d/u60-5g stop >/dev/null 2>&1; ${restore_nas}; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=4'; sleep 1; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1'; sleep 4; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g start >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
+		}
+		trigger_slow_refresh();
+	}
+	let resp = { ok: all_ok, lte: j1, nr: j2 };
+	if (!all_ok) resp.error = (!ok1 && !ok2) ? 'unlock_lte_and_nr_failed' : (!ok1 ? 'unlock_lte_failed' : 'unlock_nr_failed');
+	print(sprintf('%J\n', resp));
+	if (!all_ok) exit(1);
 } else if (cmd == 'reset-locks') {
 	let ls = read_lock_state();
 	let was_lte_locked = !!ls.lte_locked;
 	let was_nr_locked  = !!ls.nr_locked;
-	if (was_lte_locked) sh(`${QMI_DIAG} unlock-lte`);
-	if (was_nr_locked)  sh(`${QMI_DIAG} unlock-nr`);
+	let r1 = was_lte_locked ? sh(`${QMI_DIAG} unlock-lte`) : '{"ok":true,"rat":"LTE","locked":false}';
+	let r2 = was_nr_locked  ? sh(`${QMI_DIAG} unlock-nr`)  : '{"ok":true,"rat":"NR5G","locked":false}';
 	let rb = sh('/usr/sbin/u60-nas-ctl reset-all');
-	write_lock_state({ lte_locked: false, lte_pci: 0, lte_earfcn: 0, nr_locked: false, nr_pci: 0, nr_arfcn: 0, nr_scs: 30, nr_band: 0 });
-	if (was_lte_locked) {
-		spawn_detached(`flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=4'; sleep 1; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1'; sleep 4; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
-	} else {
-		spawn_detached(`sleep 2; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
+	let j1 = safe_json_obj(r1);
+	let j2 = safe_json_obj(r2);
+	let jb = safe_json_obj(rb);
+	let ok1 = !!(j1 && j1.ok === true);
+	let ok2 = !!(j2 && j2.ok === true);
+	let okb = !!(jb && jb.ok === true);
+	if (!ok1) j1 = (j1 && length(keys(j1)) > 0) ? j1 : { ok: false, rat: 'LTE', error: 'unlock_lte_failed' };
+	if (!ok2) j2 = (j2 && length(keys(j2)) > 0) ? j2 : { ok: false, rat: 'NR5G', error: 'unlock_nr_failed' };
+	if (!okb) jb = (jb && length(keys(jb)) > 0) ? jb : { ok: false, error: 'reset_bands_failed' };
+	if (ok1) {
+		ls.lte_locked = false;
+		ls.lte_pci = 0;
+		ls.lte_earfcn = 0;
 	}
-	trigger_slow_refresh();
-	print((rb || '{"ok":true}') + '\n');
+	if (ok2) {
+		ls.nr_locked = false;
+		ls.nr_pci = 0;
+		ls.nr_arfcn = 0;
+		ls.nr_scs = 30;
+		ls.nr_band = 0;
+	}
+	write_lock_state(ls);
+	let all_ok = (ok1 && ok2 && okb);
+	if (all_ok) {
+		if (was_lte_locked) {
+			spawn_detached(`flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=4'; sleep 1; flock -w 3 /tmp/u60-at.lock /usr/sbin/u60-nas-ctl at 'AT+CFUN=1'; sleep 4; [ ! -f /data/openwrt-custom/state/mobile-data.disabled ] && [ ! -f /data/openwrt-custom/state/airplane-mode.enabled ] && /etc/init.d/u60-5g restart >/dev/null 2>&1; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
+		} else {
+			spawn_detached(`sleep 2; echo 1 > /tmp/.u60-force-slow; /usr/sbin/u60-modemd --once >/dev/null 2>&1`, '/tmp/u60-cell-lock.log');
+		}
+		trigger_slow_refresh();
+	}
+	let resp = { ok: all_ok, bands: jb, lte: j1, nr: j2 };
+	if (!all_ok) resp.error = !okb ? (jb.error || 'reset_bands_failed') : (!ok1 ? 'unlock_lte_failed' : 'unlock_nr_failed');
+	print(sprintf('%J\n', resp));
+	if (!all_ok) exit(1);
 } else if (cmd == 'set-imei') {
 	let imei = replace(ARGV[1] || '', /[^0-9]/g, '');
 	let out = sh(`${QMI_DIAG} set-imei '${imei}'`);
@@ -1888,17 +2137,49 @@ if (cmd == 'signaling') {
 	}
 	print(sprintf('%J\n', { ok, parts: length(pdus), qmi_error: last_err, error: ok ? '' : `短信发送失败 (QMI 错误码 ${last_err})` }));
 } else if (cmd == 'sms-delete') {
-	let target = ARGV[1] || '';
-	let ids = split(target, ',');
+	let target = trim(ARGV[1] || '');
 	let del_prefixes = [];
-	for (let item in ids) {
-		let p = split(trim(item), ':');
-		if (length(p) == 2 && (p[0] == 'uim' || p[0] == 'nv') && match(p[1], /^[0-9]+$/)) {
-			let idx_n = int(p[1], 10);
-			let cid = `${p[0]}:${idx_n}`;
-			sh(`/usr/sbin/u60-nas-ctl sms-delete '${p[0]}' '${idx_n}'`);
-			push(del_prefixes, `sms:${cid}`);
+	let del_arch_ids = {};
+	let clear_all_arch = (target == 'all' || target == '*');
+	if (clear_all_arch) {
+		let rj = safe_json(sh('/usr/sbin/u60-nas-ctl sms-list-raw'), {});
+		for (let it in (rj.items || [])) {
+			if (it && (it.storage == 'uim' || it.storage == 'nv')) {
+				let idx_n = int(it.index || 0, 10);
+				sh(`/usr/sbin/u60-nas-ctl sms-delete '${it.storage}' '${idx_n}'`);
+				push(del_prefixes, `sms:${it.storage}:${idx_n}`);
+			}
 		}
+	} else {
+		let ids = split(target, ',');
+		for (let item in ids) {
+			let p = split(trim(item), ':');
+			if (length(p) == 2 && (p[0] == 'uim' || p[0] == 'nv') && match(p[1], /^[0-9]+$/)) {
+				let idx_n = int(p[1], 10);
+				let cid = `${p[0]}:${idx_n}`;
+				sh(`/usr/sbin/u60-nas-ctl sms-delete '${p[0]}' '${idx_n}'`);
+				push(del_prefixes, `sms:${cid}`);
+			} else if (length(p) == 2 && p[0] == 'arch' && match(p[1], /^[0-9]+$/)) {
+				let cid = `arch:${int(p[1], 10)}`;
+				del_arch_ids[cid] = true;
+				push(del_prefixes, `sms:${cid}`);
+			}
+		}
+	}
+	if (clear_all_arch || length(keys(del_arch_ids)) > 0) {
+		let alock = fs.open(SMS_ARCH_LOCK, 'a', 0600);
+		if (alock) alock.lock('x');
+		let arch = load_sms_archive();
+		if (clear_all_arch) {
+			for (let am in (arch.messages || [])) {
+				if (am && am.id) push(del_prefixes, `sms:${am.id}`);
+			}
+			arch.messages = [];
+		} else {
+			arch.messages = filter(arch.messages || [], am => !(am && del_arch_ids[am.id]));
+		}
+		save_sms_archive(arch);
+		if (alock) alock.close();
 	}
 	if (length(del_prefixes) > 0) {
 		let keep_fn = (k) => {
@@ -1909,7 +2190,7 @@ if (cmd == 'signaling') {
 			return true;
 		};
 		if (fs.stat(SMS_READ_FILE))
-			write_lines_arr(SMS_READ_FILE, filter(read_lines_arr(SMS_READ_FILE), keep_fn), 256);
+			write_lines_arr(SMS_READ_FILE, filter(read_lines_arr(SMS_READ_FILE), keep_fn), 384);
 		if (fs.stat(DISM_FILE))
 			write_lines_arr(DISM_FILE, filter(read_lines_arr(DISM_FILE), keep_fn), 128);
 	}

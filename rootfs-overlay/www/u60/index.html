@@ -14,27 +14,44 @@
   <link rel="manifest" href="/u60/manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="/u60/icon.svg">
   <link rel="apple-touch-icon" href="/u60/icon.svg">
-  <link rel="stylesheet" href="/u60/app.css?v=20261209v1">
+  <link rel="stylesheet" href="/u60/app.css?v=20261213v3">
   <script>
     (function () {
       var root = document.documentElement;
-      var isStandalone = !!window.navigator.standalone ||
-        (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
-      if (isStandalone) root.classList.add('ios-pwa');
+      function checkStandalone() {
+        return !!window.navigator.standalone ||
+          (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
+      }
       function syncViewport() {
+        var isStandalone = checkStandalone();
+        root.classList.toggle('ios-pwa', isStandalone);
         var winH = window.innerHeight || root.clientHeight || 0;
+        var vvH = (window.visualViewport && window.visualViewport.height)
+          ? Math.round(window.visualViewport.height)
+          : winH;
         var scr = window.screen;
-        var isLand = Math.abs(window.orientation || 0) === 90;
-        var scrH = scr ? (isLand ? (scr.width || 0) : (scr.height || 0)) : 0;
-        if (winH > 0) root.style.setProperty('--app-h', winH + 'px');
-        if (isStandalone && scrH > 0 && (scrH - winH) >= 20 && (scrH - winH) <= 100) {
-          root.classList.add('ios-pwa-inset-clipped');
-        } else {
-          root.classList.remove('ios-pwa-inset-clipped');
+        var isLand = (window.matchMedia && window.matchMedia('(orientation: landscape)').matches) ||
+          Math.abs(window.orientation || 0) === 90;
+        var sMin = scr ? Math.min(scr.width || 0, scr.height || 0) : 0;
+        var sMax = scr ? Math.max(scr.width || 0, scr.height || 0) : 0;
+        var scrH = isLand ? sMin : sMax;
+        var effH = vvH || winH;
+        var kbOpen = scrH > 0 && effH > 0 && (scrH - effH) > 140;
+        root.classList.toggle('kb-open', kbOpen);
+
+        if (isStandalone && !kbOpen && scrH > 0 && winH > 0 && (scrH - winH) >= 0 && (scrH - winH) <= 110) {
+          /* iOS Home Screen WebApp often clips window.innerHeight by the 34px bottom safe-area
+           * (leaving a 34px blank band at the bottom). Force full physical screen height. */
+          root.style.setProperty('--app-h', scrH + 'px');
+        } else if (effH > 0) {
+          root.style.setProperty('--app-h', effH + 'px');
         }
       }
       syncViewport();
       window.addEventListener('resize', syncViewport);
+      if (window.visualViewport) {
+        window.visualViewport.addEventListener('resize', syncViewport);
+      }
       window.addEventListener('orientationchange', function () { setTimeout(syncViewport, 80); });
       window.addEventListener('pageshow', syncViewport);
     })();
@@ -111,6 +128,6 @@
 
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/u60/app.js?v=20261209v1"></script>
+  <script src="/u60/app.js?v=20261213v4"></script>
 </body>
 </html>

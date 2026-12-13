@@ -1675,17 +1675,21 @@ return view.extend({
 		}
 		return E('div', { 'style': 'display:flex;flex-direction:column;gap:12px;' },
 			vms.map(function(m) {
-				var unread = !m.read;
+				var unread = (m.unread != null) ? !!m.unread : !m.read;
 				var cname = lookupContactName(self.contacts, m.number);
-				return E('div', {
-					'class': 'uv-card',
+				var badgeEl = E('span', {
+					'class': 'u60-vm-badge',
+					'data-vmid': m.id || '',
+					'style': 'padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:700;color:#fff;background:' + (unread ? '#ef4444' : '#64748b')
+				}, [ unread ? '新留言' : '已读' ]);
+				var cardEl = E('div', {
+					'class': 'uv-card u60-vm-card',
+					'data-vmid': m.id || '',
 					'style': 'padding:16px 18px;border-color:' + (unread ? 'rgba(239,68,68,0.4)' : 'var(--uv-border)') + ';'
 				}, [
 					E('div', { 'style': 'display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:10px;' }, [
 						E('div', { 'style': 'display:flex;align-items:center;gap:10px;flex-wrap:wrap;' }, [
-							E('span', {
-								'style': 'padding:3px 9px;border-radius:999px;font-size:11.5px;font-weight:700;color:#fff;background:' + (unread ? '#ef4444' : '#64748b')
-							}, [ unread ? '新留言' : '已读' ]),
+							badgeEl,
 							E('b', { 'style': 'font-size:16px;' }, [ cname ? (cname + ' (' + m.number + ')') : (m.number || '未知号码') ]),
 							E('span', { 'style': 'font-size:12.5px;color:var(--uv-green);font-weight:600;' }, [ '时长 ' + fmtDur(m.duration_sec || 1) ]),
 							E('span', { 'style': 'font-size:12.5px;color:var(--uv-muted);' }, [ m.time || '' ])
@@ -1715,6 +1719,7 @@ return view.extend({
 										var j = {};
 										try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
 										self.lastVmSig = '';
+										self.lastVmIdsSig = '';
 										self.updateLiveUi(j);
 										toastInfo('已删除该条语音留言');
 									});
@@ -1723,21 +1728,48 @@ return view.extend({
 						])
 					]),
 					E('audio', {
+						'class': 'u60-vm-audio',
+						'data-vmid': m.id || '',
 						'controls': '',
 						'preload': 'metadata',
 						'src': self.vmWavUrl(m.id, false),
 						'style': 'width:100%;height:38px;',
-						'play': function() {
+						'play': function(ev) {
+							var curAud = ev && ev.target;
+							document.querySelectorAll('#u60-vc-vm-box audio').forEach(function(other) {
+								if (other !== curAud && !other.paused) other.pause();
+							});
 							if (!m.read) {
 								m.read = true;
-								fs.exec('/usr/bin/u60-ctl', [ 'voice-vm-read', m.id ]).then(function() {
-									self.lastVmSig = '';
-									return self.refreshVoice();
+								if ('unread' in m) m.unread = false;
+								cardEl.style.borderColor = 'var(--uv-border)';
+								badgeEl.style.background = '#64748b';
+								badgeEl.textContent = '已读';
+								if (self.lastVoice) {
+									if (Array.isArray(self.lastVoice.voicemails)) {
+										self.lastVoice.voicemails.forEach(function(it) {
+											if (it && it.id === m.id) it.read = true;
+										});
+										self.lastVmSig = self.lastVoice.voicemails.map(function(it) {
+											return it.id + ':' + (it.read ? '1' : '0');
+										}).join('|');
+										self.lastVmIdsSig = self.lastVoice.voicemails.map(function(it) {
+											return it.id;
+										}).join('|');
+									}
+									self.lastVoice.vm_unread = Math.max(0, Number(self.lastVoice.vm_unread || 1) - 1);
+									self.updateLiveUi(self.lastVoice);
+								}
+								fs.exec('/usr/bin/u60-ctl', [ 'voice-vm-read', m.id ]).then(function(res) {
+									var j = {};
+									try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
+									if (j && j.ok) self.updateLiveUi(j);
 								});
 							}
 						}
 					})
 				]);
+				return cardEl;
 			})
 		);
 	},
@@ -2024,10 +2056,37 @@ return view.extend({
 					: ('共 ' + v.voicemails.length + ' 条留言');
 			}
 			var vmSig = v.voicemails.map(function(m) { return m.id + ':' + (m.read ? '1' : '0'); }).join('|');
+			var vmIdsSig = v.voicemails.map(function(m) { return m.id; }).join('|');
 			if (vmSig !== this.lastVmSig) {
-				this.lastVmSig = vmSig;
 				var vbox = document.getElementById('u60-vc-vm-box');
-				if (vbox) dom.content(vbox, this.buildVoicemailList(v.voicemails));
+				var playingAud = false;
+				if (vbox) {
+					vbox.querySelectorAll('audio').forEach(function(a) {
+						if (!a.paused && !a.ended) playingAud = true;
+					});
+				}
+				if (vbox && playingAud && vmIdsSig === this.lastVmIdsSig) {
+					var readMap = {};
+					v.voicemails.forEach(function(m) { readMap[m.id] = !!m.read; });
+					vbox.querySelectorAll('.u60-vm-card').forEach(function(c) {
+						var cid = c.getAttribute('data-vmid') || '';
+						if (cid in readMap) {
+							c.style.borderColor = readMap[cid] ? 'var(--uv-border)' : 'rgba(239,68,68,0.4)';
+						}
+					});
+					vbox.querySelectorAll('.u60-vm-badge').forEach(function(b) {
+						var bid = b.getAttribute('data-vmid') || '';
+						if (bid in readMap) {
+							b.style.background = readMap[bid] ? '#64748b' : '#ef4444';
+							b.textContent = readMap[bid] ? '已读' : '新留言';
+						}
+					});
+					this.lastVmSig = vmSig;
+				} else {
+					this.lastVmSig = vmSig;
+					this.lastVmIdsSig = vmIdsSig;
+					if (vbox) dom.content(vbox, this.buildVoicemailList(v.voicemails));
+				}
 			}
 		}
 
@@ -2090,6 +2149,7 @@ return view.extend({
 		self.contactSearch = '';
 		self.contacts = loadContacts();
 		self.lastVmSig = null;
+		self.lastVmIdsSig = Array.isArray(v.voicemails) ? v.voicemails.map(function(m) { return m.id; }).join('|') : '';
 		self.lastHistSig = null;
 
 		gVoiceAudio.onUiSync = function() {
@@ -2516,6 +2576,7 @@ return view.extend({
 								var j = {};
 								try { j = JSON.parse((res && res.stdout) || '{}'); } catch (e) {}
 								self.lastVmSig = '';
+								self.lastVmIdsSig = '';
 								self.updateLiveUi(j);
 								toastInfo('已清空全部语音留言');
 							});

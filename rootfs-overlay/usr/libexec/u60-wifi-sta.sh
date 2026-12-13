@@ -4,14 +4,20 @@ set -u
 
 IFACE="${1:-wlan0}"
 CONF="/var/run/hostapd-u60/wpa_supplicant-${IFACE}.conf"
+READY_STAMP="/tmp/run/u60-sta-launching.${IFACE}"
 mkdir -p /var/run/wpa_supplicant /tmp/run
 
 [ -f "$CONF" ] || exit 0
+: > "$READY_STAMP" 2>/dev/null || :
+rm -f "/var/run/wpa_supplicant/${IFACE}"
 
 attempt=0
 while [ ! -d "/sys/class/net/$IFACE" ]; do
 	attempt=$((attempt + 1))
-	[ "$attempt" -lt 30 ] || exit 1
+	if [ "$attempt" -ge 30 ]; then
+		rm -f "$READY_STAMP" 2>/dev/null || :
+		exit 1
+	fi
 	sleep 1
 done
 
@@ -29,7 +35,7 @@ sysctl -qw "net.ipv6.conf.${IFACE}.disable_ipv6=0" \
 sleep 1
 ip link set dev "$IFACE" up 2>/dev/null || :
 
-rm -f "/var/run/wpa_supplicant/${IFACE}"
+rm -f "/var/run/wpa_supplicant/${IFACE}" "$READY_STAMP"
 if [ -x /proc/1/root/usr/sbin/wpa_supplicant ] && [ -x /proc/1/root/lib/ld-musl-aarch64.so.1 ]; then
 	exec /proc/1/root/lib/ld-musl-aarch64.so.1 --library-path /proc/1/root/usr/lib:/proc/1/root/lib /proc/1/root/usr/sbin/wpa_supplicant -D nl80211 -i "$IFACE" -c "$CONF"
 fi

@@ -43,6 +43,9 @@
    - 彻底抛弃高内存占用的网页渲染方案，使用纯 C 2D 矢量抗锯齿渲染引擎直驱 DRM 双缓冲帧存（`native-screen/`），支持锁屏封面、PIN 锁、双击唤醒（DT2W）、浅睡/深睡零雪花屏唤醒及网页端可视化主题制作工坊。
 6. **电源、旁路直供与反向快充管理**
    - 支持电池充电保护（旁路直供停充）、OTG 供电 + USB 有线网络并发、18W 纯充电宝快充输出模式，以及 macOS / Windows / iOS / Android 免驱 USB 网卡自适应。
+7. **可选外部内核模块管理、BBR 拥塞控制与本机 SDK 导出（`服务 → 内核模块管理`）**
+   - 提供跨 `B27 / B28 / B31`（`Linux 5.15-perf`）全版本自适应的外部 `.ko` 模块验证加载与持久化控制工具（`rootfs-overlay/usr/sbin/u60-kmod-ctl`、`rootfs-overlay/www/luci-static/resources/view/u60/kmods.js`），完整保留原厂 30+ 个闭源硬件驱动并内置活动引导槽备份与全分区回读 SHA-256 校验还原机制。
+   - 预置 `tcp_bbr`（`BBR + fq` 拥塞控制）、`nft_fib_inet`、`macvlan`、`r8152`（Type-C USB 2.5GbE 有线网卡）、`usbserial / usb_wwan / option` 等常用扩展模块，支持网页端拖拽上传自定义 `.ko`（安装前自动执行 AArch64 ELF64、Android GKI `struct module` 布局及 17,000+ 内核导出符号 CRC 强校验）与一键导出本机专属模块编译 SDK。
 
 ---
 

@@ -2,6 +2,7 @@
 # Early boot decision evaluator for ZTE U60 Pro (B31) Custom OpenWrt 25.12.6 takeover.
 # Invoked once per boot right after /etc overlay and /data are mounted at S03.
 set -u
+umask 022
 
 CUSTOM_BASE="/data/openwrt-custom"
 STATE_DIR="$CUSTOM_BASE/state"
@@ -15,6 +16,21 @@ for _rp in /sys/class/remoteproc/remoteproc*; do
 		echo enabled > "$_rp/recovery" 2>/dev/null || :
 	fi
 done
+
+# When running an unlocked `-patched` kernel (e.g. `5.15.194-perf-patched`), stock OpenWrt 23.05
+# `kmodloader` (`/sbin/insmod`) checks `/lib/modules/$(uname -r)` before `init_module()`, while
+# `start_wlan_cnss_le` runs `find /lib/modules -name cnss2.ko` (which requires real directories, not symlinks).
+# Mount an in-RAM OverlayFS (`CONFIG_OVERLAY_FS=y`) over `/lib/modules` right at S02 so `/lib/modules/$(uname -r)`
+# exists as a real directory and all lower SquashFS directories stay real directories for `find`, with zero flash writes.
+_krel="$(uname -r 2>/dev/null || :)"
+if [ -n "$_krel" ] && [ ! -d "/lib/modules/$_krel" ] && [ -d /lib/modules ]; then
+	_lm_up="/tmp/.u60-lm-upper"
+	_lm_wk="/tmp/.u60-lm-work"
+	mkdir -p "$_lm_up/$_krel" "$_lm_wk" 2>/dev/null && {
+		mount -t overlay overlay -o "lowerdir=/lib/modules,upperdir=$_lm_up,workdir=$_lm_wk,context=u:r:file.libfile" /lib/modules 2>/dev/null || \
+			mount -t overlay overlay -o "lowerdir=/lib/modules,upperdir=$_lm_up,workdir=$_lm_wk" /lib/modules 2>/dev/null || :
+	}
+fi
 
 mkdir -p "$STATE_DIR" 2>/dev/null || {
 	echo "stock" > "$DECISION_FILE"

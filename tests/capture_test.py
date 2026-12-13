@@ -163,6 +163,21 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(target.read_text(), 'keep')
                 self.assertTrue(Path(root, name).is_symlink())
 
+    def test_capture_modes_and_invalid_mode(self):
+        for mode in ('all', 'nas', 'rrc', 'nr', 'lte'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                r = self.invoke(root, f'mode_{mode}')
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+                status = json.loads(Path(root, 'status').read_text())
+                self.assertEqual(status['capture_mode'], mode)
+                self.assertTrue(status['ok'])
+        with tempfile.TemporaryDirectory() as root:
+            r = self.invoke(root, 'mode_bogus')
+            self.assertNotEqual(r.returncode, 0)
+            err = json.loads(r.stdout)
+            self.assertFalse(err['ok'])
+            self.assertEqual(err['error'], 'invalid_capture_mode')
+
 
 if __name__ == '__main__':
     unittest.main()

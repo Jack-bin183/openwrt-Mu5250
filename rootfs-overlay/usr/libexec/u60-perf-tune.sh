@@ -279,8 +279,12 @@ tune_runtime() {
 		echo 2 > "/proc/irq/$irq/smp_affinity" 2>/dev/null || :
 	done
 
-	# 4. Enable Multi-Core RPS / RFS / XPS + FQ-CoDel AQM across Wi-Fi, USB NCM & 5G RMNET queues
-	sysctl -qw net.core.default_qdisc=fq_codel 2>/dev/null || :
+	# 4. Enable Multi-Core RPS / RFS / XPS + FQ (when BBR loaded) or FQ-CoDel AQM across Wi-Fi, USB NCM & 5G RMNET queues
+	if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null && [ ! -f /data/openwrt-custom/state/bbr.disabled ]; then
+		sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr 2>/dev/null || :
+	else
+		sysctl -qw net.core.default_qdisc=fq_codel 2>/dev/null || :
+	fi
 	echo 32768 > /proc/sys/net/core/rps_sock_flow_entries 2>/dev/null || :
 	for wdev in wlan0 wlan2; do
 		[ -d "/sys/class/net/$wdev" ] && ip link set dev "$wdev" txqueuelen 1000 2>/dev/null || :
@@ -400,7 +404,14 @@ tune_runtime() {
 }
 
 case "$MODE" in
-	ini)     sysctl -qw net.core.default_qdisc=fq_codel 2>/dev/null || :; tune_ini_all ;;
+	ini)
+		if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null && [ ! -f /data/openwrt-custom/state/bbr.disabled ]; then
+			sysctl -qw net.core.default_qdisc=fq net.ipv4.tcp_congestion_control=bbr 2>/dev/null || :
+		else
+			sysctl -qw net.core.default_qdisc=fq_codel 2>/dev/null || :
+		fi
+		tune_ini_all
+		;;
 	runtime) tune_runtime ;;
 	*)       tune_ini_all; tune_runtime ;;
 esac
