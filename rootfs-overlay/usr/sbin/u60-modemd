@@ -826,6 +826,11 @@ function now_monotonic_ms() {
 	return int(sec * 1000);
 }
 
+// 返回单调递增的秒级运行时间，避免 NTP 校时回拨导致内部轮询计时卡死
+function now_monotonic_s() {
+	return int(now_monotonic_ms() / 1000);
+}
+
 function poll_cpu_pct() {
 	let st = read_first('/proc/stat', '');
 	let line = split(st, '\n')[0] || '';
@@ -1714,8 +1719,9 @@ function update_traffic_state(rx_b, tx_b) {
 	}
 
 	let save_iv = (g_autosleep_mode == 's2idle' || (g_wifi_idle_sleeping && !g_has_usb_partner)) ? 900 : 30;
-	if (now_s - g_last_traf_save >= save_iv) {
-		g_last_traf_save = now_s;
+	let mono_s = now_monotonic_s();
+	if (g_last_traf_save <= 0 || (mono_s - g_last_traf_save) >= save_iv || mono_s < g_last_traf_save) {
+		g_last_traf_save = mono_s;
 		fs.mkdir('/data/openwrt-custom/state');
 		fs.writefile(TRAF_LEDGER + '.tmp', sprintf('%J\n', {
 			cycle_id: g_traf_mem.cycle_id,
@@ -2142,10 +2148,11 @@ function ensure_usb_lan_bridged() {
 				is_up = true;
 			}
 
-			if (lost_brport && (time() - g_usb_rebind_last_s) >= 60 &&
+			let cur_mono_s = now_monotonic_s();
+			if (lost_brport && (g_usb_rebind_last_s <= 0 || (cur_mono_s - g_usb_rebind_last_s) >= 60 || cur_mono_s < g_usb_rebind_last_s) &&
 			    !is_usb_bind_locked() &&
 			    read_first('/sys/kernel/config/usb_gadget/g1/UDC', '') != '') {
-				g_usb_rebind_last_s = time();
+				g_usb_rebind_last_s = cur_mono_s;
 				pulse_usb_udc_async(uif);
 			}
 		}
@@ -2287,7 +2294,8 @@ function check_usb_in_pipe_stall(now_s) {
 }
 
 function manage_usb_typec_and_lan() {
-	let now_s = time();
+	// USB 状态机内部定时统一使用单调秒，防止时钟回拨卡住角色切换与自愈
+	let now_s = now_monotonic_s();
 	let rev_mode = get_rev_chg_mode();
 	let bat_pct  = read_num('/sys/class/power_supply/battery/capacity', 100);
 	let bat_tmp  = read_num('/sys/class/power_supply/battery/temp', 300);
@@ -2364,7 +2372,7 @@ function manage_usb_typec_and_lan() {
 			force_wifi_refresh = true;
 		}
 		if (g_prev_usb_partner === false && has_partner && !fs.access('/tmp/u60-screen.awake')) {
-			fs.writefile('/tmp/u60-wake-usb', '' + now_s);
+			fs.writefile('/tmp/u60-wake-usb', '' + time());
 			system('kill -USR1 $(pidof u60-screen-ui) >/dev/null 2>&1 || true');
 		}
 		g_prev_usb_partner = has_partner;
@@ -2725,6 +2733,7 @@ let g_live_wan_bps = 0;
 function build_full_state(ui_active) {
 	if (ui_active == null) ui_active = true;
 	let t_ms = now_monotonic_ms();
+	let mono_s = int(t_ms / 1000);
 	let now_s = time();
 
 	// WAN interface stats & live bps
@@ -2746,7 +2755,7 @@ function build_full_state(ui_active) {
 	let bark_sum = load_bark_summary();
 
 	let wan_v4 = g_cached_wan_v4, wan_v6 = g_cached_wan_v6;
-	let need_net_fork = (ui_active && (now_s - g_last_eco_net_s) >= 2) || ARGV[0] == '--once' || g_last_eco_net_s == 0 || (now_s - g_last_eco_net_s) >= 30;
+	let need_net_fork = (ui_active && ((mono_s - g_last_eco_net_s) >= 2 || mono_s < g_last_eco_net_s)) || ARGV[0] == '--once' || g_last_eco_net_s == 0 || (mono_s - g_last_eco_net_s) >= 30 || mono_s < g_last_eco_net_s;
 	if (need_net_fork) {
 		wan_v4 = '';
 		wan_v6 = '';
@@ -2838,7 +2847,7 @@ function build_full_state(ui_active) {
 		if (chg_pol == 0) {
 			if (qcom_rchg != 0 || zte_uipol != 0 || zte_cust != 1 || usb_plug_edge ||
 			    (usb_in_now && bat_pct < 99 && bat_st == 'Discharging' && i_ma < -100) ||
-			    (usb_in_now && (g_last_lcm_ext_s <= 0 || (now_s - g_last_lcm_ext_s) >= 21600)))
+			    (usb_in_now && (g_last_lcm_ext_s <= 0 || (mono_s - g_last_lcm_ext_s) >= 21600 || mono_s < g_last_lcm_ext_s)))
 				need_pol_sync = true;
 		} else if (chg_pol == 1) {
 			if (zte_uipol != 0 || (usb_in_now && zte_cust != 2) ||
@@ -2847,14 +2856,14 @@ function build_full_state(ui_active) {
 				need_pol_sync = true;
 		} else if (chg_pol == 2) {
 			if (qcom_rchg != 1 || qcom_rcur != 0 || zte_uipol != 0 || zte_cust != 1 || usb_plug_edge ||
-			    (usb_in_now && (g_last_lcm_ext_s <= 0 || (now_s - g_last_lcm_ext_s) >= 21600)))
+			    (usb_in_now && (g_last_lcm_ext_s <= 0 || (mono_s - g_last_lcm_ext_s) >= 21600 || mono_s < g_last_lcm_ext_s)))
 				need_pol_sync = true;
 		}
-		if (need_pol_sync && (g_applied_chg_pol != chg_pol || usb_plug_edge || (now_s - g_last_chg_apply_s) >= 5)) {
+		if (need_pol_sync && (g_applied_chg_pol != chg_pol || usb_plug_edge || g_last_chg_apply_s <= 0 || (mono_s - g_last_chg_apply_s) >= 5 || mono_s < g_last_chg_apply_s)) {
 			apply_chg_policy_sysfs(chg_pol, usb_in_now ? bat_pct : 0);
 			g_applied_chg_pol = chg_pol;
-			g_last_chg_apply_s = now_s;
-			if (chg_pol == 0 || chg_pol == 2) g_last_lcm_ext_s = now_s;
+			g_last_chg_apply_s = mono_s;
+			if (chg_pol == 0 || chg_pol == 2) g_last_lcm_ext_s = mono_s;
 			zte_cust  = read_num(ZTE_CUST_MODE_SYSFS, (chg_pol == 1) ? 2 : 1);
 			zte_uipol = read_num(ZTE_UI_POL_SYSFS, 0);
 			qcom_rchg = read_num(QCOM_RCHG_SYSFS, 0);
@@ -2900,8 +2909,8 @@ function build_full_state(ui_active) {
 	}
 
 	let p_w     = (usb_on && usb_p_w > bat_p_w) ? usb_p_w : bat_p_w;
-	if (g_cached_bat_cycles < 0 || g_last_bat_meta_s == 0 || (now_s - g_last_bat_meta_s) >= 600) {
-		g_last_bat_meta_s = now_s;
+	if (g_cached_bat_cycles < 0 || g_last_bat_meta_s == 0 || (mono_s - g_last_bat_meta_s) >= 600 || mono_s < g_last_bat_meta_s) {
+		g_last_bat_meta_s = mono_s;
 		let soh_v = int(read_num('/sys/class/qcom-battery/soh', -1));
 		if (soh_v <= 0 || soh_v > 100) {
 			let cf = read_num('/sys/class/power_supply/battery/charge_full', 0);
@@ -3029,7 +3038,7 @@ function build_full_state(ui_active) {
 	// OpenClash / Mihomo status
 	let oc_running = g_cached_oc_run;
 	if (need_net_fork) {
-		g_last_eco_net_s = now_s;
+		g_last_eco_net_s = mono_s;
 		let oc_pid = sh('pidof clash clash_meta mihomo');
 		oc_running = length(oc_pid) > 0;
 		g_cached_oc_run = oc_running;
@@ -3052,9 +3061,9 @@ function build_full_state(ui_active) {
 				system('/usr/libexec/u60-oc-power.sh resume </dev/null >/dev/null 2>&1 &');
 			}
 		} else if (!ui_active && rev_chg_mode == 0 && !fs.access('/tmp/u60-wifi-applying')) {
-			if (g_radio_off_idle_since <= 0) g_radio_off_idle_since = now_s;
+			if (g_radio_off_idle_since <= 0 || g_radio_off_idle_since > mono_s) g_radio_off_idle_since = mono_s;
 			if (oc_running && oc_en_cfg && !fs.access('/tmp/u60-oc-paused-sleep') &&
-			    !fs.access('/tmp/u60-oc-transitioning') && (now_s - g_radio_off_idle_since) >= 20) {
+			    !fs.access('/tmp/u60-oc-transitioning') && (mono_s - g_radio_off_idle_since) >= 20) {
 				g_cached_oc_run = false;
 				oc_running = false;
 				system('/usr/libexec/u60-oc-power.sh pause </dev/null >/dev/null 2>&1 &');
@@ -3554,13 +3563,15 @@ function peek_live_wan_bps() {
 }
 
 let tick = 1;
-let g_last_sim_poll_s = time();
+let init_mono_s = now_monotonic_s();
+let g_last_sim_poll_s = init_mono_s;
 let g_last_medium_poll_ms = now_monotonic_ms();
 let g_last_ca_fast_ms = g_last_medium_poll_ms;
-let g_last_ui_sms_s = time();
-let g_last_ui_slow_s = time();
+let g_last_ui_sms_s = init_mono_s;
+let g_last_ui_slow_s = init_mono_s;
 while (true) {
 	let loop_t0_ms = now_monotonic_ms();
+	let mono_s = int(loop_t0_ms / 1000);
 	manage_usb_typec_and_lan();
 	let scr_awake = fs.access('/tmp/u60-screen.awake');
 	let now_s = time();
@@ -3595,8 +3606,8 @@ while (true) {
 	let slow_iv_s = high_tput ? 45 : 20;
 
 	let swapped = false;
-	if (force_slow || (ui_active && (now_s - g_last_sim_poll_s) >= sim_iv_s) || (!ui_active && g_autosleep_mode != 's2idle' && !g_wifi_idle_sleeping && (tick % 6 == 0))) {
-		g_last_sim_poll_s = now_s;
+	if (force_slow || (ui_active && ((mono_s - g_last_sim_poll_s) >= sim_iv_s || mono_s < g_last_sim_poll_s)) || (!ui_active && g_autosleep_mode != 's2idle' && !g_wifi_idle_sleeping && (tick % 6 == 0))) {
+		g_last_sim_poll_s = mono_s;
 		swapped = poll_sim_hotswap();
 	}
 	let medium_due = ((loop_t0_ms - g_last_medium_poll_ms) >= med_iv_ms) || (loop_t0_ms < g_last_medium_poll_ms);
@@ -3609,8 +3620,8 @@ while (true) {
 		g_last_ca_fast_ms = loop_t0_ms;
 		poll_ca_sccs_fast();
 	}
-	if (ui_active && (now_s - g_last_ui_sms_s) >= sms_iv_s) {
-		g_last_ui_sms_s = now_s;
+	if (ui_active && ((mono_s - g_last_ui_sms_s) >= sms_iv_s || mono_s < g_last_ui_sms_s)) {
+		g_last_ui_sms_s = mono_s;
 		force_wifi_refresh = true;
 		poll_sms_summary();
 		if (fs.access('/data/openwrt-custom/state/bark.json'))
@@ -3618,8 +3629,8 @@ while (true) {
 	} else if (!ui_active) {
 		if (g_autosleep_mode != 's2idle' &&
 		    ((any_wifi_enabled && !g_wifi_idle_sleeping) || g_has_usb_partner || length(cached_wifi?.clients || []) > 0) &&
-		    (now_s - g_last_eco_wifi_s) >= 15) {
-			g_last_eco_wifi_s = now_s;
+		    (g_last_eco_wifi_s <= 0 || (mono_s - g_last_eco_wifi_s) >= 15 || mono_s < g_last_eco_wifi_s)) {
+			g_last_eco_wifi_s = mono_s;
 			force_wifi_refresh = true;
 		}
 		if (g_autosleep_mode != 's2idle' && (tick % 12 == 0)) {
@@ -3628,8 +3639,8 @@ while (true) {
 				system('flock -n /tmp/u60-bark.lock /usr/sbin/u60-bark check >/dev/null 2>&1 &');
 		}
 	}
-	if (swapped || force_slow || (ui_active && (now_s - g_last_ui_slow_s) >= slow_iv_s)) {
-		g_last_ui_slow_s = now_s;
+	if (swapped || force_slow || (ui_active && ((mono_s - g_last_ui_slow_s) >= slow_iv_s || mono_s < g_last_ui_slow_s))) {
+		g_last_ui_slow_s = mono_s;
 		fs.unlink('/tmp/.u60-force-slow');
 		force_wifi_refresh = true;
 		poll_modem_slow();
@@ -3695,7 +3706,7 @@ while (true) {
 				entered_any = true;
 				for (let k = 0; k < 3 && !has_fast_wake(time()); k++)
 					sleep(100);
-				if ((time() - maint_anchor_s) >= 300) break;
+				if ((time() - maint_anchor_s) >= 300 || time() < maint_anchor_s) break;
 			}
 			if (fs.access('/sys/power/wake_lock')) fs.writefile('/sys/power/wake_lock', 'u60_keep_awake\n');
 			if (fs.access('/sys/power/autosleep')) fs.writefile('/sys/power/autosleep', 'off\n');
@@ -3707,7 +3718,7 @@ while (true) {
 			g_autosleep_mode = 'awake';
 		}
 	}
-	let usb_negotiating = g_has_usb_partner && g_usb_attach_since_s > 0 && (now_s - g_usb_attach_since_s) < 35 &&
+	let usb_negotiating = g_has_usb_partner && g_usb_attach_since_s > 0 && mono_s >= g_usb_attach_since_s && (mono_s - g_usb_attach_since_s) < 35 &&
 	                      read_first('/sys/class/udc/a600000.dwc3/state', '') != 'configured';
 	let elapsed_ms = now_monotonic_ms() - loop_t0_ms;
 	if (elapsed_ms < 0) elapsed_ms = 0;
