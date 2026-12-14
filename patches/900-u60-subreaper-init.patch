@@ -133,7 +133,7 @@ index 8464ba9..03b8490 100644
 +		} else {
 +			if (access("/etc/hotplug-u60.json", R_OK) == 0)
 +				hotplug("/etc/hotplug-u60.json");
-+			ignore(symlink("/tmp/shm", "/dev/shm"));
++			(void)symlink("/tmp/shm", "/dev/shm");
 +			procd_state_next();
 +		}
  		break;
