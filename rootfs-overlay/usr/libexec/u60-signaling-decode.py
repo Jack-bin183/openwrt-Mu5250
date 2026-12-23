@@ -65,17 +65,30 @@ NR_RRC_TYPES = {
     "SIB7": ["SIB7"], "SIB8": ["SIB8"], "SIB9": ["SIB9"],
 }
 
+# Used when the channel is UNKNOWN (e.g. an OTA header version outside the C-side
+# whitelist). Every ASN.1 root is tried with a strict UPER round-trip so a
+# mis-guess cannot produce a plausible-looking tree. LTE also tries NB-IoT roots.
 _FALLBACK_RRC_TYPES = {
     "NR": [
         "SIB5", "SIB4", "SIB3", "SIB2", "SIB1",
         "SIB6", "SIB7", "SIB8", "SIB9",
         "RadioBearerConfig", "RRCReconfiguration", "RRCReconfigurationComplete",
         "UE_NR_Capability", "UE_MRDC_Capability",
+        "DL_DCCH_Message", "UL_DCCH_Message", "DL_CCCH_Message", "UL_CCCH_Message",
+        "UL_CCCH1_Message", "PCCH_Message", "BCCH_DL_SCH_Message", "BCCH_BCH_Message",
     ],
     "LTE": [
         "SystemInformationBlockType1", "UE_EUTRA_Capability",
+        "DL_DCCH_Message", "UL_DCCH_Message", "BCCH_DL_SCH_Message", "PCCH_Message",
+        "DL_CCCH_Message", "UL_CCCH_Message", "BCCH_BCH_Message",
     ],
 }
+
+_NBIOT_FALLBACK_TYPES = [
+    "BCCH_BCH_Message_NB", "BCCH_BCH_Message_TDD_NB", "BCCH_DL_SCH_Message_NB",
+    "PCCH_Message_NB", "DL_CCCH_Message_NB", "DL_DCCH_Message_NB",
+    "UL_CCCH_Message_NB", "UL_DCCH_Message_NB", "SC_MCCH_Message_NB",
+]
 
 _STANDALONE_UL_RRC_TYPES = {
     "RRCReconfigurationComplete", "UE_NR_Capability",
@@ -91,7 +104,19 @@ LTE_RRC_TYPES = {
     "DL_DCCH": ["DL_DCCH_Message"],
     "UL_CCCH": ["UL_CCCH_Message"],
     "UL_DCCH": ["UL_DCCH_Message"],
+    # NB-IoT RRC (TS 36.331 NB-IoT) lives in RRCLTE.NBIOT_RRC_Definitions. The C
+    # side already maps the *_NB PDU ids to these channel names.
+    "BCCH_BCH_NB": ["BCCH_BCH_Message_NB", "BCCH_BCH_Message_TDD_NB"],
+    "BCCH_DL_SCH_NB": ["BCCH_DL_SCH_Message_NB"],
+    "PCCH_NB": ["PCCH_Message_NB"],
+    "DL_CCCH_NB": ["DL_CCCH_Message_NB"],
+    "DL_DCCH_NB": ["DL_DCCH_Message_NB"],
+    "UL_CCCH_NB": ["UL_CCCH_Message_NB"],
+    "UL_DCCH_NB": ["UL_DCCH_Message_NB"],
+    "SC_MCCH_NB": ["SC_MCCH_Message_NB"],
 }
+
+NR_RRC_CONTAINER_FIELDS = ("ul-DCCH-MessageNR-r15", "ul-DCCH-MessageNR-r16")
 
 # 3GPP TS 24.501 Table 9.7.2: infer direction for B800 5GSM when vendor slot has none.
 NAS_5GSM_DIRECTIONS = {
@@ -1204,6 +1229,87 @@ def link_radio(records, metadata):
         radio['summary'] = _radio_label(radio)
 
 
+def _rrc_definition_set(rat, channel):
+    """Return the pycrate ASN.1 definition object for a RAT/channel pair."""
+    if rat == "NR":
+        return decoder_module("NR_RRC", "pycrate_asn1dir.RRCNR").NR_RRC_Definitions
+    module = decoder_module("LTE_RRC", "pycrate_asn1dir.RRCLTE")
+    if channel and str(channel).endswith("_NB"):
+        return module.NBIOT_RRC_Definitions
+    return module.EUTRA_RRC_Definitions
+
+
+def _iter_nr_rrc_containers(node):
+    """Yield (field, bytes) for UL NR RRC messages embedded in LTE RRC MRDC/IRAT IEs.
+
+    TS 36.331 Rel-15/16 carries the NR UL-DCCH-Message in
+    ULInformationTransferMRDC-r15 / ULInformationTransferIRAT-r16 as an OCTET
+    STRING. Downlink NR RRC goes over NR SRB (0xB821) and has no LTE container.
+    """
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in NR_RRC_CONTAINER_FIELDS and isinstance(value, dict) and isinstance(value.get("hex"), str):
+                try:
+                    yield key, bytes.fromhex(value["hex"])
+                except ValueError:
+                    continue
+            else:
+                yield from _iter_nr_rrc_containers(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_nr_rrc_containers(item)
+
+
+def _decode_nr_rrc_container(blob):
+    definitions = decoder_module("NR_RRC", "pycrate_asn1dir.RRCNR").NR_RRC_Definitions
+    pdu = definitions.UL_DCCH_Message
+    pdu.from_uper(blob)
+    value = pdu()
+    name = rrc_message_name(value) or "UL_DCCH_Message"
+    return {
+        "decoded": True,
+        "name": name,
+        "rrc_name": name,
+        "asn1_type": "UL_DCCH_Message",
+        "value": json_value(value),
+        "text": pdu.to_asn1(),
+    }
+
+
+def _attach_nr_rrc_containers(result):
+    """Decode UL NR RRC containers already carried inside a decoded LTE RRC message."""
+    containers = list(_iter_nr_rrc_containers(result.get("value")))
+    if not containers:
+        return
+    embedded = []
+    for field, blob in containers:
+        item = {"field": field, "length": len(blob)}
+        try:
+            item.update(_decode_nr_rrc_container(blob))
+        except Exception as exc:
+            item.update(decoded=False, reason="nr_rrc_decode_failed",
+                        error="%s: %s" % (type(exc).__name__, exc))
+        embedded.append(item)
+    result["embedded_nr_rrc"] = embedded
+    names = []
+    for item in embedded:
+        if item.get("decoded") and item.get("name") and item["name"] not in names:
+            names.append(item["name"])
+    if names:
+        base = result.get("name") or ""
+        result["name"] = ("%s / NR %s" % (base, " + ".join(names))) if base else ("NR " + " + ".join(names))
+    parts = [result.get("text") or ""] if result.get("text") else []
+    for index, item in enumerate(embedded, 1):
+        if item.get("decoded"):
+            parts.append("\n=== Embedded NR RRC #%d: %s ===\n%s" % (
+                index, item.get("name") or "NR RRC", item.get("text") or ""))
+        else:
+            parts.append("\n=== Embedded NR RRC #%d: 解码失败（%s）===" % (
+                index, item.get("error") or item.get("reason")))
+    if parts:
+        result["text"] = "\n".join(parts)
+
+
 def decode_rrc(record):
     if record.get("incomplete_segments"):
         missing = int(record.get("missing_mask") or 0)
@@ -1256,11 +1362,13 @@ def decode_rrc(record):
     channel = record.get("channel")
     candidates = {"NR": NR_RRC_TYPES, "LTE": LTE_RRC_TYPES}.get(rat, {}).get(channel)
     strict_roundtrip = False
+    fallback = False
     if not candidates and rat == "NR" and record.get("pdu_id") == 22:
         candidates = ["SIB5"]
     elif not candidates:
         candidates = _FALLBACK_RRC_TYPES.get(rat)
         strict_roundtrip = True
+        fallback = True
     if not candidates:
         return {
             "decoded": False,
@@ -1270,12 +1378,12 @@ def decode_rrc(record):
         }
 
     payload = bytes.fromhex(record.get("payload_hex", ""))
-    if rat == "NR":
-        definitions = decoder_module("NR_RRC", "pycrate_asn1dir.RRCNR").NR_RRC_Definitions
-    else:
-        definitions = decoder_module("LTE_RRC", "pycrate_asn1dir.RRCLTE").EUTRA_RRC_Definitions
+    attempts = [(type_name, _rrc_definition_set(rat, channel)) for type_name in candidates]
+    if fallback and rat == "LTE":
+        nb_defs = decoder_module("LTE_RRC", "pycrate_asn1dir.RRCLTE").NBIOT_RRC_Definitions
+        attempts.extend((type_name, nb_defs) for type_name in _NBIOT_FALLBACK_TYPES)
     errors = []
-    for type_name in candidates:
+    for type_name, definitions in attempts:
         try:
             pdu = getattr(definitions, type_name)
             pdu.from_uper(payload)
@@ -1357,6 +1465,7 @@ def decode_rrc(record):
                         result["nas_encrypted"] = False
                         result["nas_decrypted"] = True
                         result["message"] = "外层 RRC ASN.1 与内嵌加密 NAS 已解密并完整解码。"
+            _attach_nr_rrc_containers(result)
             return result
         except Exception as exc:
             errors.append({"asn1_type": type_name, "error": "%s: %s" % (type(exc).__name__, exc)})
@@ -2323,7 +2432,7 @@ def update_worker_state(**changes):
 
 def detail_cache_key(record):
     parts = [
-        12,
+        13,
         record.get("direction"),
         record.get("rat"),
         record.get("layer"),
@@ -2382,7 +2491,7 @@ def _flow_cache(record, detail):
     # Content-only fields: never store a capture ID, sequence or a pairing
     # in the shared decoder cache. Fingerprints stay inside the worker.
     fields = {k: detail[k] for k in ('decoded', 'reason', 'rrc_name', 'rrc_tx', 'rrc_prefix_type', 'radio',
-                                     'outer_name', 'inner_name') if detail.get(k) is not None}
+                                     'outer_name', 'inner_name', 'embedded_nr_rrc') if detail.get(k) is not None}
     if record.get('layer') == 'RRC' and detail.get('embedded_nas'):
         fields['embedded_nas'] = detail['embedded_nas']
         blobs = list(_embedded_blobs(detail.get('value')))
@@ -2625,6 +2734,8 @@ def decode_names(path, limit, lane=None, *, cached_only=False):
                     item.update({k: v for k, v in flow.items() if not k.startswith('_')})
                     if 'embedded_nas' in item:
                         item['embedded_nas'] = [dict(v) for v in item['embedded_nas']]
+                    if 'embedded_nr_rrc' in item:
+                        item['embedded_nr_rrc'] = [dict(v) for v in item['embedded_nr_rrc']]
                 if hint and hint.get('paired_plain_nas'):
                     if item.get('nas_encrypted') and not item.get('nas_decrypted'):
                         n_lbl = (name_snap.get(hint['nas_key']) or (None,))[0] or hint['nas_label']
@@ -3055,6 +3166,8 @@ def _load_records_and_details(path, decode_details=True):
         item['evidence'] = _evidence(record, item)
         if 'embedded_nas' in item:
             item['embedded_nas'] = [dict(v) for v in item['embedded_nas']]
+        if 'embedded_nr_rrc' in item:
+            item['embedded_nr_rrc'] = [dict(v) for v in item['embedded_nr_rrc']]
         if type(seq) is not int or seq <= 0:
             continue
         by_seq[seq] = record
@@ -3101,7 +3214,7 @@ def export_decoded_jsonl(path, out_stream):
             'asn1_type', 'decoder_class', 'nas_encrypted', 'nas_decrypted',
             'cipher_alg', 'inferred_name', 'inference_seq', 'inference_delay_ms',
             'psi', 'pti', 'cause_code', 'cause_text', 'rrc_prefix_type',
-            'embedded_nas', 'security_header_type', 'security_header_label',
+            'embedded_nas', 'embedded_nr_rrc', 'security_header_type', 'security_header_label',
             'partial_decoded', 'ue_nr_release', 'ue_nr_bands',
             'radio_context', 'qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'rrc_tx', 'rrc_name', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name', 'paired_plain_nas',
             'network_events', 'network_evicted', 'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
@@ -3237,6 +3350,10 @@ def _format_pcapng_comment(record, detail):
                   'outer_name', 'inner_name', 'psi', 'pti', 'clock_status', 'clock_epoch', 'modem_relative_us'):
         if det.get(field) is not None:
             parts.append('%s=%s' % (field, det[field]))
+    for child in det.get('embedded_nr_rrc') or ():
+        parts.append('embeddedNR=' + str(child.get('name') or 'NR-RRC'))
+        if not child.get('decoded'):
+            parts.append('embeddedNR_error=' + str(child.get('reason') or child.get('error') or 'decode_failed'))
     for child in det.get('embedded_nas') or ():
         parts.append('embedded=' + str(child.get('name') or 'NAS'))
         for field in ('direct_seq', 'inner_seq', 'observation_seq', 'observation_link', 'evidence', 'qfis', 'copy_window', 'copy_delta_us'):

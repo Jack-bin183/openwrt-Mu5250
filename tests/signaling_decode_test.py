@@ -555,6 +555,76 @@ class SignalingDecodeTest(unittest.TestCase):
             finally:
                 lane.close()
 
+    def test_embedded_lte_mrdc_nr_rrc_container(self):
+        from pycrate_asn1dir import RRCLTE, RRCNR
+        nas = bytes.fromhex("7e00670100062e0101c10000")
+        nr = RRCNR.NR_RRC_Definitions.UL_DCCH_Message
+        nr.set_val({"message": ("c1", ("ulInformationTransfer", {"criticalExtensions": (
+            "ulInformationTransfer", {"dedicatedNAS-Message": nas})}))})
+        nr_bytes = nr.to_uper()
+        mrdc = RRCLTE.EUTRA_RRC_Definitions.UL_DCCH_Message
+        ies = {"ul-DCCH-MessageNR-r15": nr_bytes}
+        crit = {"criticalExtensions": ("c1", ("ulInformationTransferMRDC-r15", ies))}
+        mrdc.set_val({"message": ("messageClassExtension", ("c2", ("ulInformationTransferMRDC-r15", crit)))})
+        rec = dict(rat="LTE", layer="RRC", channel="UL_DCCH", direction="uplink",
+                   payload_hex=mrdc.to_uper().hex())
+        detail = DECODER["decode_rrc"](rec)
+        self.assertTrue(detail["decoded"])
+        self.assertIn("ulInformationTransferMRDC", detail["name"])
+        self.assertIn("NR ulInformationTransfer", detail["name"])
+        child = detail["embedded_nr_rrc"][0]
+        self.assertTrue(child["decoded"])
+        self.assertEqual(child["name"], "ulInformationTransfer")
+        self.assertEqual(child["field"], "ul-DCCH-MessageNR-r15")
+        self.assertIn("Embedded NR RRC #1", detail["text"])
+        comment = DECODER["_format_pcapng_comment"](rec, detail)
+        self.assertIn("embeddedNR=ulInformationTransfer", comment)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "nr_in_lte.jsonl")
+            path.write_text(json.dumps(dict(rec, seq=1, capture_id="c")) + "\n")
+            out = io.StringIO()
+            self.assertEqual(DECODER["export_decoded_jsonl"](str(path), out), 1)
+            exported = json.loads(out.getvalue())
+            self.assertEqual(exported["embedded_nr_rrc"][0]["name"], "ulInformationTransfer")
+        # A malformed container must not break the successfully decoded LTE outer.
+        bad = RRCLTE.EUTRA_RRC_Definitions.UL_DCCH_Message
+        bad_ies = {"ul-DCCH-MessageNR-r15": b""}
+        bad_crit = {"criticalExtensions": ("c1", ("ulInformationTransferMRDC-r15", bad_ies))}
+        bad.set_val({"message": ("messageClassExtension", ("c2", ("ulInformationTransferMRDC-r15", bad_crit)))})
+        bad_detail = DECODER["decode_rrc"](dict(rec, payload_hex=bad.to_uper().hex()))
+        self.assertTrue(bad_detail["decoded"])
+        self.assertFalse(bad_detail["embedded_nr_rrc"][0]["decoded"])
+        self.assertEqual(bad_detail["embedded_nr_rrc"][0]["reason"], "nr_rrc_decode_failed")
+
+    def test_nbiot_rrc_channels_decode(self):
+        from pycrate_asn1dir import RRCLTE
+        B = RRCLTE.NBIOT_RRC_Definitions
+        pdu = B.UL_DCCH_Message_NB
+        pdu.set_val({"message": ("c1", ("ulInformationTransfer-r13", {
+            "criticalExtensions": ("ulInformationTransfer-r13", {
+                "dedicatedInfoNAS-r13": bytes.fromhex("07415b")})}))})
+        detail = DECODER["decode_rrc"](dict(rat="LTE", layer="RRC", channel="UL_DCCH_NB",
+                                             direction="uplink", payload_hex=pdu.to_uper().hex()))
+        self.assertTrue(detail["decoded"])
+        self.assertEqual(detail["name"], "ulInformationTransfer-r13")
+        page = B.PCCH_Message_NB
+        page.set_val({"message": ("c1", ("paging-r13", {}))})
+        d2 = DECODER["decode_rrc"](dict(rat="LTE", layer="RRC", channel="PCCH_NB",
+                                        payload_hex=page.to_uper().hex()))
+        self.assertTrue(d2["decoded"])
+        self.assertEqual(d2["name"], "paging-r13")
+
+    def test_unknown_lte_channel_falls_back_to_root_messages(self):
+        payload = "080069bef56df778003ae91010170700"
+        detail = DECODER["decode_rrc"](dict(rat="LTE", layer="RRC", channel="UNKNOWN",
+                                            direction="downlink", payload_hex=payload))
+        self.assertTrue(detail["decoded"])
+        self.assertEqual(detail["asn1_type"], "DL_DCCH_Message")
+        self.assertIn("Security mode command", detail["name"])
+        bad = DECODER["decode_rrc"](dict(rat="LTE", layer="RRC", channel="UNKNOWN", payload_hex="ffffffff"))
+        self.assertFalse(bad["decoded"])
+        self.assertEqual(bad["reason"], "unsupported_rrc_channel")
+
     def test_crypto_3gpp_vectors(self):
         nc = DECODER["NAS_CRYPTO"]
         self.assertIsNotNone(nc)
