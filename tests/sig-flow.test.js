@@ -104,4 +104,74 @@ assert(!multi.procedures.some(p=>p.status==='complete'));
 assert.deepEqual(multi.procedures.find(p=>p.status==='rejected').refs,[4,5]);
 assert.equal(multi.procedures.find(p=>p.status==='rejected').cell.plmn,'46000');
 assert.match(evidence({...a,radio_context:ctxA}),/C1 · 46011 · PCI 0/);
+
+const {captureCapacity,cellOf,cellOptions,matchesCell,qualityGroups,renderCapture} = require('../rootfs-overlay/www/u60/sig-flow.js');
+const status = {running:true,started_ts:10,updated_ts:20,duration_sec:15,remaining_sec:5,
+  max_records:100,count:25,byte_limit:4000,output_bytes:2000,raw_bytes:10};
+assert.deepEqual(captureCapacity(status),{records:{used:25,limit:100,percent:25},
+  bytes:{used:2000,limit:4000,percent:50},eta:10,timer:5});
+assert.equal(captureCapacity({...status,count:80}).eta,3);
+assert.equal(captureCapacity({...status,capacity_eta_sec:7}).eta,7);
+assert.equal(captureCapacity({...status,capacity_eta_sec:null}).eta,null);
+assert.equal(captureCapacity({...status,count:0,output_bytes:0}).eta,null);
+assert.equal(captureCapacity({...status,running:false,capacity_eta_sec:7}).eta,null);
+assert.equal(captureCapacity({...status,duration_sec:0}).timer,null);
+assert.equal(captureCapacity({...status,count:1000}).records.percent,100);
+assert.equal(captureCapacity({...status,count:1000}).eta,0);
+assert.deepEqual(captureCapacity(),{records:null,bytes:null,eta:null,timer:null});
+
+const first = {...a,radio_context:ctxA};
+const other = {...b,radio_context:{...ctxA,index:2,plmn:'00101'}};
+const fallback = {...c,pci:0,arfcn:42};
+const unassigned = {...direct,pci:0,arfcn:620000};
+const cells = [first,other,fallback,unassigned,header];
+assert.deepEqual(cellOptions(cells).plmn.map(x=>x[0]),['00101','46011','unknown']);
+assert.deepEqual(cellOptions(cells).pci.map(x=>x[0]),['0','unknown']);
+assert.deepEqual(cells.filter(r=>matchesCell(r,{plmn:'46011',pci:'0',arfcn:620000,index:'1'})),[first]);
+assert.deepEqual(cells.filter(r=>matchesCell(r,{plmn:'46011',index:2})),[]);
+assert.deepEqual(cells.filter(r=>matchesCell(r,{pci:0,arfcn:'42'})),[fallback]);
+assert.deepEqual(cells.filter(r=>matchesCell(r,{pci:'unknown'})),[unassigned,header]);
+assert.deepEqual(cells.filter(r=>matchesCell(r,{index:'unknown'})),[fallback,unassigned,header]);
+assert.equal(cellOf({...fallback,rat:'LTE',pci:504}).pci,null);
+assert.equal(cellOf({...fallback,arfcn:0}).pci,null);
+assert.equal(cellOf({...fallback,opaque:true}).pci,null);
+assert.equal(cellOf({...fallback,rat:'LTE',pci:503}).pci,503);
+assert(!buildFlow([first,other,{...c,radio_context:ctxA}]).procedures.some(p=>p.status==='complete'));
+assert(!buildFlow([{...a,pci:0,arfcn:42},{...b,pci:0,arfcn:43},fallback]).procedures.some(p=>p.status==='complete'));
+assert.deepEqual(buildFlow(cells.filter(r=>matchesCell(r,{index:'2'}))).events.map(e=>e.seq),[2]);
+const groups = qualityGroups([...cells,{...first,seq:20,truncated:true},{...first,seq:21,decoded:null},
+  {...other,seq:22,decode_status:'failed'},{...first,capture_id:'two',seq:23}]);
+assert(groups.windowOnly);
+assert.deepEqual(groups.groups.map(c=>[c.plmn,c.total,c.success,c.failed,c.pending,c.truncated,c.unknown]),[
+  ['46011',3,1,0,1,1,0],['00101',2,1,1,0,0,0],[null,1,1,0,0,0,0],[null,2,1,0,0,0,1]]);
+const summary = {capture_id:'one',groups:groups.groups,index_pending:true};
+assert(!qualityGroups([],summary,'one').windowOnly);
+assert(qualityGroups([],summary,'two').windowOnly);
+assert(qualityGroups(cells,{...summary,groups_omitted:true}).windowOnly);
+
+// Dependency-free DOM fixture: ensure telemetry stays separate, updates in
+// place and falls back to the current window when the capture ID changes.
+const doc = {getElementById:()=>null,createElement:tag=>({tag,children:[],classList:{add(){}},
+  appendChild(child){this.children.push(child);},ownerDocument:doc})};
+doc.head=doc.createElement('head');
+const root=doc.createElement('div');
+const q = {saved:2,bytes:152,quota_records:20,quota_bytes:800,repeats:1,changes:0,quota_filtered:4};
+renderCapture(root,{...status,strategy:'smart',filtered:4,unmatched:0,truncated:2,app_dropped:1,
+  ungrouped_rrc:3,sources:{dci:{state:'degraded',reason:'callback_busy',records:0},zlog:{state:'active',records:5},aux:{state:'waiting',reason:'starting',records:0}},
+  paging:q,sib:q,reserve_records:40,reserve_bytes:1600,cell_capture:[{...ctxA,rat:'NR',seen:4,saved:2,filtered:2}]},cells,summary);
+const panel=root.__capture;
+assert.match(panel.time.textContent,/容量预计剩余 10 s · 定时剩余 5 s/);
+assert.match(panel.counts.textContent,/主动过滤 4 · 未匹配 0 · 截断 2 · 应用丢弃 1/);
+assert.match(panel.dci.textContent,/DCI 降级 · 0 · 回调忙/);
+assert.match(panel.aux.textContent,/等待首条/);
+assert.match(panel.capture.info.textContent,/未归属 RRC 3/);
+assert.match(panel.quota.info.textContent,/独立 SIB5/);
+assert.match(panel.quota.info.textContent,/预留 40[^]*Paging[^]*SIB[^]*配额过滤 4/);
+assert.match(panel.capture.info.textContent,/C1 · 46011 · PCI 0/);
+assert.match(panel.quality.info.textContent,/索引中/);
+panel.quality.panel.open=true;
+renderCapture(root,{running:false},cells,null);
+assert(panel.time.hidden && panel.sources.hidden && panel.grid.hidden && panel.quota.panel.hidden);
+assert(panel.quality.panel.open && root.children.length===1);
+assert.match(panel.quality.info.textContent,/当前未筛选窗口/);
 console.log('Signal flow tests passed');

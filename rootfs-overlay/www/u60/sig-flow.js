@@ -4,6 +4,139 @@
 'use strict';
 const normalize = name => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const num = x => Number.isInteger(x) ? x : null;
+
+// Limits apply to saved rows and the on-disk output, not payload bytes or
+// the size of the (possibly filtered) list window. A null ETA is intentional.
+function captureCapacity(st = {}) {
+  const valid = n => Number.isFinite(n) && n >= 0;
+  const meter = (used, limit) => valid(used) && valid(limit) && limit > 0
+    ? {used, limit, percent:Math.min(100, Math.floor(used * 1000 / limit) / 10)} : null;
+  const records = meter(st.count, st.max_records), bytes = meter(st.output_bytes, st.byte_limit);
+  const timer = st.running && st.duration_sec > 0 && valid(st.remaining_sec) ? st.remaining_sec : null;
+  let eta = null;
+  if (st.running && st.capture_ready !== false) {
+    const limits = [records, bytes].filter(Boolean);
+    if (limits.some(m => m.used >= m.limit)) eta = 0;
+    else if (valid(st.capacity_eta_sec)) eta = st.capacity_eta_sec;
+    else if (st.capacity_eta_sec === undefined) {
+      const elapsed = valid(st.elapsed_sec) ? st.elapsed_sec : st.started_ts > 0 ? st.updated_ts - st.started_ts : 0;
+      const remaining = limits.filter(m => m.used > 0).map(m => (m.limit - m.used) * elapsed / m.used);
+      if (valid(elapsed) && elapsed > 0 && remaining.length) eta = Math.ceil(Math.min(...remaining));
+    }
+  }
+  return {records, bytes, eta, timer};
+}
+
+// Shared telemetry uses text nodes only. Keep disclosure controls and scroll
+// positions alive when either client polls, including while a filter is active.
+function renderCapture(root, st = {}, items = [], cellQuality, t = s => s) {
+  if (!root) return;
+  const doc = root.ownerDocument;
+  const add = (parent, tag, cls) => {
+    const el = doc.createElement(tag);
+    el.className = cls;
+    parent.appendChild(el);
+    return el;
+  };
+  let ui = root.__capture;
+  if (!ui) {
+    if (!doc.getElementById('u60-capture-style')) {
+      const style = add(doc.head,'style','');
+      style.id = 'u60-capture-style';
+      style.textContent = `
+.u60-capture{font:13px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:anywhere;white-space:normal;text-align:left}
+.u60-capture [hidden]{display:none!important}
+.u60-capture .cap-body{display:grid;gap:7px;margin:10px 0 14px;grid-template-columns:minmax(0,1fr)}
+.u60-capture .cap-grid{display:grid;gap:6px 12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr))}
+.u60-capture progress{display:block;width:100%;height:7px;margin:4px 0;accent-color:#159b87;border:none;border-radius:6px;background:#8195af36;overflow:hidden}
+.u60-capture progress::-webkit-progress-bar{background:transparent}.u60-capture progress::-webkit-progress-value{background:#159b87}
+.u60-capture .cap-alert{border-left:3px solid #e89332;padding-left:7px;background:#e8933215}
+.u60-capture .cap-detail{background:#8195af14;border-radius:8px;padding:5px 9px;margin:0}
+.u60-capture summary{cursor:pointer;font-weight:600;white-space:normal;line-height:1.65}
+.u60-capture .cap-info{max-height:34vh;overflow:auto;white-space:pre-line;font-size:12px;line-height:1.7;margin-top:5px}
+`;
+    }
+    root.classList.add('u60-capture');
+    const box = add(root,'div','cap-body'), grid = add(box,'div','cap-grid');
+    ui = root.__capture = {box,grid,meters:{},time:add(box,'strong',''),counts:add(box,'div',''),sources:add(box,'div','cap-grid')};
+    for (const k of ['records','bytes']) {
+      const row = add(grid,'label','');
+      ui.meters[k] = {row,label:add(row,'span',''),bar:add(row,'progress','')};
+    }
+    for (const k of ['dci','zlog','aux']) ui[k] = add(ui.sources,'div','');
+    for (const k of ['quota','capture','quality']) {
+      const panel = add(box,'details','cap-detail');
+      ui[k] = {panel,title:add(panel,'summary',''),info:add(panel,'div','cap-info')};
+    }
+  }
+  const n = x => Number.isFinite(x) ? x : '—';
+  const bytes = x => !Number.isFinite(x) ? '—' : x >= 1048576 ? (x/1048576).toFixed(2)+' MiB' : x >= 1024 ? (x/1024).toFixed(1)+' KiB' : x+' B';
+  const metrics = (obj, fields) => fields.filter(([k]) => obj[k] != null).map(([k,label]) => t(label)+' '+n(obj[k])).join(' · ');
+  const section = (key, title, lines) => {
+    const {panel,info,title:summary} = ui[key];
+    panel.hidden = !lines.length;
+    summary.textContent = title;
+    const text = lines.join('\n');
+    if (info.textContent !== text) info.textContent = text;
+  };
+  const cap = captureCapacity(st);
+  ui.grid.hidden = !cap.records && !cap.bytes;
+  for (const [k,label,fmt] of [['records','记录容量',n],['bytes','文件容量',bytes]]) {
+    const m = cap[k], {row,bar,label:caption} = ui.meters[k];
+    row.hidden = !m;
+    if (!m) continue;
+    caption.textContent = `${t(label)} ${fmt(m.used)} / ${fmt(m.limit)} · ${m.percent}%`;
+    bar.max = m.limit; bar.value = m.used;
+    bar.title = m.used + ' / ' + m.limit;
+    row.className = m.percent >= 90 ? 'cap-alert' : '';
+  }
+  const time = [];
+  if (st.running) {
+    if (!ui.grid.hidden) time.push(t('容量预计剩余')+' '+(cap.eta == null ? t('暂无法估算') : cap.eta+' s'));
+    if (cap.timer != null) time.push(t('定时剩余')+' '+cap.timer+' s');
+    else if (st.duration_sec === 0) time.push(t('未设定时'));
+  }
+  ui.time.hidden = !time.length;
+  ui.time.textContent = time.join(' · ');
+  ui.counts.textContent = metrics(st,[['filtered','主动过滤'],['unmatched','未匹配'],['truncated','截断'],['app_dropped','应用丢弃'],['cross_duplicates','跨源重复']]);
+  ui.counts.hidden = !ui.counts.textContent;
+  const states = {off:'关闭',waiting:'等待',active:'正常',degraded:'降级'};
+  const reasons = {not_requested:'当前模式未请求',not_built:'未编译支持',init_failed:'初始化失败',no_records:'未收到记录',poll_errors:'轮询出错',
+    mask_rejected:'订阅被拒',mask_send_failed:'订阅发送失败',shutdown_timeout:'退出超时',queue_overflow:'队列溢出',starting:'等待首条',callback_busy:'回调忙'};
+  ui.sources.hidden = !st.sources;
+  for (const k of ['dci','zlog','aux']) {
+    const src = st.sources?.[k], el = ui[k];
+    el.hidden = !src;
+    if (!src) continue;
+    el.className = src.state === 'degraded' ? 'cap-alert' : '';
+    el.textContent = [k.toUpperCase()+' '+t(states[src.state] || '未知'),n(src.records),src.reason && t(reasons[src.reason] || src.reason)].filter(x=>x || x===0).join(' · ');
+  }
+  const quota = [];
+  if (st.reserve_records != null || st.reserve_bytes != null) quota.push(`${t('专用信令预留')} ${n(st.reserve_records)} ${t('条')} / ${bytes(st.reserve_bytes)}`);
+  for (const [key,name] of [['paging','Paging'],['sib','SIB']]) {
+    const q = st[key];
+    if (!q) continue;
+    quota.push(`${name} · ${t('已存 / 上限')} ${n(q.saved)} / ${n(q.quota_records)} ${t('条')} · ${bytes(q.bytes)} / ${bytes(q.quota_bytes)}`,
+      metrics(q,[['repeats','重复'],['changes','变化'],['quota_filtered','配额过滤']]));
+  }
+  if (quota.length) quota.push(t('SIB 包括 BCCH_DL_SCH 和独立 SIB5，不含 MIB。主动过滤或未匹配不等于空口丢包。'));
+  const strategies = {smart:'智能精简',raw:'原始完整',priority:'关键事件优先'};
+  section('quota',t('保存配额与预留')+' · '+t(strategies[st.strategy] || '未知策略'),quota);
+  const capture = Array.isArray(st.cell_capture) ? st.cell_capture : [];
+  const lines = capture.map(c => `${c.rat} · ${cellLabel(c) || t('未归属')}\n`+
+    metrics(c,[['seen','观测'],['saved','保存'],['filtered','过滤'],['truncated','截断'],['dropped','丢弃']]));
+  if (st.ungrouped_rrc != null) lines.unshift(t('未归属 RRC')+' '+n(st.ungrouped_rrc));
+  if (lines.length) lines.unshift(t('全场 RRC，仅显示已确认的 PLMN 和小区上下文。'));
+  section('capture',t('分小区采集质量')+' · '+capture.length,lines);
+  const {groups,windowOnly} = qualityGroups(items,cellQuality,st.capture_id);
+  const decoded = groups.map(c => `${c.rat || '—'} · ${cellLabel(c) || t('未归属')}\n`+
+    metrics(c,[['total','总数'],['success','成功'],['failed','失败'],['pending','待解码'],['truncated','截断或缺片'],['unknown','未知']]));
+  if (decoded.length || (!windowOnly && cellQuality.index_pending)) decoded.unshift(windowOnly ? t('仅统计当前未筛选窗口，非全场。') :
+    t('已索引记录，不受窗口筛选影响。')+' '+t(cellQuality.index_pending ? '索引中' : '索引完成'));
+  section('quality',t('分小区解析质量')+' · '+groups.length,decoded);
+  ui.box.hidden = [...ui.box.children].every(el => el.hidden);
+}
+
 function source(r) {
   if (r.diag_observed || r.opaque) return 'DIAG 观测头';
   if (r.source === 'diag_dci') return 'DCI';
@@ -24,7 +157,63 @@ function bearerLabel(b) {
   return `PDU ${b.psi} → QFI ${b.qfi} → DRB ${b.drb} → LCID ${b.lcid}（组 ${b.group_id}）`;
 }
 function cellLabel(c) {
-  return c ? `C${c.index} · ${c.plmn} · PCI ${c.pci} / ${c.arfcn}` : '';
+  if (!c) return '';
+  return [c.index != null ? 'C'+c.index : '', c.plmn, c.pci != null ? 'PCI '+c.pci : '', c.arfcn != null ? 'ARFCN '+c.arfcn : ''].filter(Boolean).join(' · ');
+}
+// Keep this in step with decoder grouping. Never assign a standalone NAS or
+// header to a cell simply because its RAT matches, or infer a PLMN from PCI.
+function cellOf(r) {
+  const rat = ['NR','LTE'].includes(r.rat) ? r.rat : 'unknown';
+  const unknown = {rat,index:null,plmn:null,pci:null,arfcn:null,source:'unknown'};
+  if (r.layer !== 'RRC' || r.diag_observed || r.opaque || rat === 'unknown') return unknown;
+  const ctx = r.radio_context;
+  const valid = c => c && Number.isInteger(c.pci) && c.pci >= 0 && c.pci <= (rat === 'NR' ? 1007 : 503) &&
+    Number.isInteger(c.arfcn) && c.arfcn > 0 && c.arfcn <= (rat === 'NR' ? 3279165 : 262143);
+  if (valid(ctx) && (!ctx.rat || ctx.rat === rat)) return {rat,index:num(ctx.index),plmn:ctx.plmn || null,pci:ctx.pci,arfcn:ctx.arfcn,source:ctx.source || 'context'};
+  if (valid(r)) return {...unknown,pci:r.pci,arfcn:r.arfcn,source:'rrc'};
+  return unknown;
+}
+const cellFields = ['plmn','pci','arfcn','index'];
+const cellValue = (c,k) => String(c[k] ?? 'unknown');
+const cellKey = c => c ? JSON.stringify(cellFields.map(k=>c[k])) : '';
+function matchesCell(r, filters = {}) {
+  const c = cellOf(r);
+  return cellFields.every(k => filters[k] == null || filters[k] === '' || filters[k] === 'all' || String(filters[k]) === cellValue(c,k));
+}
+function cellOptions(items, t = s => s) {
+  const choices = {plmn:new Map(),pci:new Map(),arfcn:new Map(),index:new Map()};
+  for (const r of items) {
+    const c = cellOf(r);
+    for (const k of cellFields) {
+      const v = cellValue(c,k);
+      if (choices[k].has(v)) continue;
+      const label = k === 'index' ? (v === 'unknown' ? t('无小区上下文') : cellLabel(c)) :
+        k.toUpperCase()+' '+(v === 'unknown' ? t('未知') : v);
+      choices[k].set(v,label);
+    }
+  }
+  for (const k of cellFields) choices[k] = [...choices[k]].sort(([a],[b])=>a.localeCompare(b,undefined,{numeric:true}));
+  return choices;
+}
+function qualityGroups(items, summary, captureId) {
+  const cid = captureId || items.find(r=>r.capture_id)?.capture_id;
+  if (Array.isArray(summary?.groups) && !summary.groups_omitted && (!cid || summary.capture_id === cid)) return {groups:summary.groups,windowOnly:false};
+  const groups = new Map();
+  for (const r of items) {
+    if (cid && r.capture_id && r.capture_id !== cid) continue;
+    const c = cellOf(r), key = c.rat+cellKey(c);
+    if (!groups.has(key)) groups.set(key,{...c,total:0,success:0,failed:0,pending:0,truncated:0,unknown:0});
+    const group = groups.get(key);
+    let state = r.decode_status;
+    if (!['success','failed','pending','truncated','unknown'].includes(state)) {
+      state = r.diag_observed || r.opaque ? 'unknown' : r.truncated || r.incomplete_segments ? 'truncated' :
+        r.nas_encrypted && !r.nas_decrypted && r.layer !== 'RRC' ? 'unknown' :
+        r.decoded === true ? 'success' : r.decoded === false ? 'failed' : 'pending';
+    }
+    group.total++;
+    group[state]++;
+  }
+  return {groups:[...groups.values()],windowOnly:true};
 }
 function evidence(r) {
   return [source(r), quality(r)[0], r.parent_seq ? '对应容器 #' + r.parent_seq : '', r.diag_ambiguous ? 'DIAG 关联有歧义' : '',
@@ -74,7 +263,7 @@ function procedures(events) {
     const name = normalize(e.name).replace(/^rrcresumerequest1$/, 'rrcresumerequest')
       .replace(/^authentictionfailure$/, 'authenticationfailure');
     if (e.layer === 'RRC' && ['rrcrelease','rrcconnectionrelease'].includes(name)) {
-      for (const [id, p] of active) if (p.rat === e.rat && (!e.cell || p.cell?.index === e.cell.index)) active.delete(id);
+      for (const [id, p] of active) if (p.rat === e.rat && (!e.cell || cellKey(p.cell) === cellKey(e.cell))) active.delete(id);
     }
     for (const d of definitions) {
       if (e.layer !== d.layer || (d.rat && e.rat !== d.rat)) continue;
@@ -93,10 +282,10 @@ function procedures(events) {
           (d.title !== 'PDU 会话建立' || e.pti !== 0);
         key = verifiable ? 'PSI ' + e.psi + ' / PTI ' + e.pti : '会话标识不足';
       }
-      const id = [e.rat,d.layer,d.title,key,e.cell?.index ?? ''].join(':');
+      const id = [e.rat,d.layer,d.title,key,cellKey(e.cell)].join(':');
       let p = active.get(id);
       // NR RRCReject can follow setup or resume; do not invent a request.
-      if (reject && d.reject === 'RRCReject' && !p && d.title === 'RRC 建链' && active.has('NR:RRC:RRC 恢复::'+(e.cell?.index ?? ''))) continue;
+      if (reject && d.reject === 'RRCReject' && !p && d.title === 'RRC 建链' && active.has('NR:RRC:RRC 恢复::'+cellKey(e.cell))) continue;
       if (!p || !verifiable || idx <= p.last || e.ms - p.start > (d.layer === 'RRC' ? 5000 : 15000) ||
           (d.kind === 'setup' && idx === 2 && !reject && p.tx != null && p.tx !== e.tx)) {
         p = {rat:e.rat,title:d.title,key,cell:e.cell,steps:[],missing:[],status:'partial',refs:[],
@@ -164,7 +353,7 @@ function buildFlow(items, status = {}) {
     if (merged.has(r.seq)) continue;
     if (r.decoded == null && !r.incomplete_segments && !r.truncated) pending++;
     const ms = origin != null && stamp(r) != null ? (stamp(r)-origin)/1000 : null;
-    const refs = [], hints = [];
+    const refs = [], hints = [], cell = cellOf(r);
     if (r.inferred_name) {
       hints.push((r.paired_plain_nas ? '时序关联，非解密：' : '流程推测：') + r.inferred_name);
       if (bySeq.has(r.inference_seq)) refs.push(r.inference_seq);
@@ -175,7 +364,7 @@ function buildFlow(items, status = {}) {
     if (r.truncated) hints.push('已保留 ' + r.length + ' / ' + (r.declared_payload_len ?? '?') + ' B');
     function event(v, layer, name, depth, src, links) {
       const [label,level] = quality(v);
-      const e = {seq:r.seq,ms,rat:r.rat,direction:r.direction,layer,depth,source:src,cell:r.radio_context,
+      const e = {seq:r.seq,ms,rat:r.rat,direction:r.direction,layer,depth,source:src,cell:cell.source === 'unknown' ? undefined : cell,
         name:name || layer,level,quality:label,refs:links,channel:depth ? '' : r.channel,
         hint:depth ? '' : hints.join(' · ')};
       if (depth) e.parentSeq = r.seq;
@@ -397,7 +586,7 @@ function renderFlow(root, model, openDetail) {
     for (const e of shown) {
       if (filter && !filter.has(e.seq) && !filter.has(e.parentSeq) && !(e.refs || []).some(id => filter.has(id))) continue;
       visible++;
-      const group = state.fold && e.group && !e.depth && !e.parentSeq ? [e.cell?.index,e.group,e.rat,e.layer,e.channel,e.direction,e.name,e.quality,e.source,e.radio?.measurement?.id,e.radio?.match?.report_seq].join('|') : '';
+      const group = state.fold && e.group && !e.depth && !e.parentSeq ? [cellKey(e.cell),e.group,e.rat,e.layer,e.channel,e.direction,e.name,e.quality,e.source,e.radio?.measurement?.id,e.radio?.match?.report_seq].join('|') : '';
       const item = { e, prev, group, foldKey: 'batch:' + e.seq, count: 1, end: e.ms };
       if (group && run && run.group === group) {
         run.count++; run.end = e.ms;
@@ -445,7 +634,7 @@ function renderFlow(root, model, openDetail) {
     const count = Math.max(1, Math.ceil(rows.length / pageSize));
     state.page = Math.min(state.page, count - 1);
     if (count > 1) nav(tools, 'page', count);
-    if (!rows.length) add(box, 'div', 'fp-empty', selected ? '当前窗口未找到关联消息，请取消筛选。' : model.pending ? '正在解码，稍后会显示时序。' : model.hiddenHeaders ? '只有 DIAG 日志头，无法还原信令正文。' : '暂无可绘制的信令，请先开始采集。');
+    if (!rows.length) add(box, 'div', 'fp-empty', selected || (model.filtered && !model.rawCount) ? '当前窗口未找到关联消息，请取消筛选。' : model.pending ? '正在解码，稍后会显示时序。' : model.hiddenHeaders ? '只有 DIAG 日志头，无法还原信令正文。' : '暂无可绘制的信令，请先开始采集。');
     const list = add(box, 'div', 'fp-list');
     if (rows.length) {
       const axis = add(list, 'div', 'fp-axis');
@@ -535,9 +724,8 @@ function renderFlow(root, model, openDetail) {
   draw();
 }
 
-// Switch views without issuing any per-record detail requests. The existing
-// raw list owns its own filters; the diagram uses the whole current window.
-function mount(root, raw, items, status, openDetail) {
+// Clients pass the same filtered window to both views, with original seq IDs.
+function mount(root, raw, items, status, openDetail, filterKey = '') {
   if (!root || !raw) return;
   let ui = root.__flowUI;
   if (!ui) {
@@ -566,16 +754,19 @@ function mount(root, raw, items, status, openDetail) {
     ui.plot.hidden = !show;
     if (!show) return;
     const cid = status.capture_id || items[0]?.capture_id;
-    if (ui.cid !== cid) { ui.cid = cid; delete ui.plot.__u60FlowState; ui.signature = null; }
+    if (ui.cid !== cid || ui.filterKey !== filterKey) {
+      ui.cid = cid; ui.filterKey = filterKey; delete ui.plot.__u60FlowState; ui.signature = null;
+    }
     const signature = JSON.stringify([cid,status.count,status.scheduler_effective,status.b821_pairs,items]);
     if (signature === ui.signature) return;
     const model = buildFlow(items, status);
+    model.filtered = !!filterKey;
     renderFlow(ui.plot,model,seq => openDetail(seq,cid));
     ui.signature = signature;
   };
   ui.update();
 }
-const api = {buildFlow,source,quality,evidence,mount,renderFlow,timeline};
+const api = {buildFlow,source,quality,evidence,mount,renderFlow,timeline,captureCapacity,renderCapture,cellOf,cellLabel,cellOptions,matchesCell,qualityGroups};
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 else global.U60SignalFlow = api;
 })(typeof window === 'undefined' ? globalThis : window);

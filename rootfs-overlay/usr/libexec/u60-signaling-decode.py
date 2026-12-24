@@ -2025,7 +2025,9 @@ def _nr_cell_context(r, cells):
     The upper 24 bits in the observed 60-bit field carry PLMN BCD. Keep
     the full field private; use a capture-local ordinal to distinguish reuse.
     """
-    if (r.get('rat') != 'NR' or r.get('log_id') != 'B821' or r.get('version') != 26
+    if (r.get('rat') != 'NR' or r.get('layer', 'RRC') != 'RRC'
+            or r.get('log_id') != 'B821' or r.get('version') != 26
+            or type(r.get('pci')) is not int or type(r.get('arfcn')) is not int
             or not r.get('capture_id') or r.get('opaque') or r.get('diag_observed')):
         return None
     try:
@@ -2042,7 +2044,7 @@ def _nr_cell_context(r, cells):
             return None
         mapping = cells.setdefault(r['capture_id'], {})
         index = mapping.setdefault((packed, pci, freq), len(mapping)+1)
-        return dict(index=index, plmn=plmn, pci=pci, arfcn=freq, source='b821_v26')
+        return dict(index=index, rat='NR', plmn=plmn, pci=pci, arfcn=freq, source='b821_v26')
     except (TypeError, ValueError):
         return None
 
@@ -2187,6 +2189,124 @@ def _link_observations(records, metadata):
                                   candidate_name=child['name'], observation_link='candidate')
 
 
+def _cell_key(record, clock):
+    """Never infer a NAS cell from proximity, the SIM, or a decoded child."""
+    cid = record.get('capture_id')
+    rat = record.get('rat')
+    if rat not in ('NR', 'LTE'):
+        rat = 'unknown'
+    if record.get('layer') == 'RRC' and not (record.get('diag_observed') or record.get('opaque')):
+        cell = clock.get('radio_context')
+        if cell:
+            return cid, rat, cell['index'], cell['plmn'], cell['pci'], cell['arfcn'], cell['source']
+        pci, freq = record.get('pci'), record.get('arfcn')
+        if (rat != 'unknown' and type(pci) is int and type(freq) is int
+                and 0 <= pci <= (1007 if rat == 'NR' else 503)
+                and 0 < freq <= (3279165 if rat == 'NR' else 262143)):
+            return cid, rat, None, None, pci, freq, 'rrc'
+    return cid, rat, None, None, None, None, 'unknown'
+
+
+def _fixed_status(record):
+    if record.get('diag_observed') or record.get('opaque'):
+        return 'unknown'
+    if record.get('truncated') or record.get('incomplete_segments'):
+        return 'truncated'
+    if (record.get('rat') not in ('NR', 'LTE')
+            or record.get('layer') not in ('RRC', 'NAS', '5GMM', '5GSM', 'EMM', 'ESM')):
+        return 'unknown'
+
+
+def _decode_status(record, detail):
+    # The RRC envelope may be successfully parsed even with protected children.
+    # Decoding just a standalone security header is not a payload decode.
+    flow = detail.get('_flow', detail)
+    reason = flow.get('reason')
+    if reason in ('incomplete_segments', 'truncated_rrc'):
+        return 'truncated'
+    if (reason in ('ciphered_nas', 'diag_metadata_only', 'decoder_unavailable',
+                   'ambiguous_lte_nas_direction', 'unsupported_rrc_channel',
+                   'unsupported_layer', 'unsupported_nas_rat') or
+            (record.get('layer') != 'RRC' and detail.get('nas_encrypted') and not detail.get('nas_decrypted'))):
+        return 'unknown'
+    if flow.get('decoded') is True:
+        return 'success'
+    return 'failed' if flow.get('decoded') is False else 'pending'
+
+
+class CellQuality:
+    """Incremental counts for stored rows, not just the NAMES tail (INDEX_LOCK).
+
+    The worker may decode a key once for many rows across different cells.
+    Keep one group reference per eligible row, and retain only the outcome
+    after the bounded name/detail caches evict the decoded body.
+    """
+    counts = ('total', 'success', 'failed', 'pending', 'truncated', 'unknown')
+    dimensions = ('capture_id', 'rat', 'index', 'plmn', 'pci', 'arfcn', 'source')
+
+    def __init__(self):
+        self.groups = {}
+        self.members = {}
+        self.outcomes = {}
+
+    def status(self, record, key):
+        return _fixed_status(record) or self.outcomes.get(key, 'pending')
+
+    def update(self, key, record, detail):
+        members = self.members.get(key)
+        if not members:
+            return
+        old = self.outcomes.get(key, 'pending')
+        new = _decode_status(record, detail)
+        if new != old:
+            self.outcomes[key] = new
+            for group in members:
+                group[old] -= 1
+                group[new] += 1
+
+    def add(self, key, record, clock):
+        cell = _cell_key(record, clock)
+        group = self.groups.get(cell)
+        if group is None:
+            group = dict(zip(self.dimensions, cell))
+            group.update(dict.fromkeys(self.counts, 0))
+            self.groups[cell] = group
+        status = _fixed_status(record)
+        if not status:
+            if key not in self.members:
+                self.members[key] = []
+                cached = NAME_CACHE.get(key)
+                if cached and cached[2]:
+                    self.outcomes[key] = _decode_status(record, cached[2])
+            self.members[key].append(group)
+            status = self.outcomes.get(key, 'pending')
+        group['total'] += 1
+        group[status] += 1
+
+    def remove(self, key, record, clock):
+        cell = _cell_key(record, clock)
+        group = self.groups[cell]
+        group['total'] -= 1
+        group[self.status(record, key)] -= 1
+        if not group['total']:
+            del self.groups[cell]
+        if not _fixed_status(record):
+            self.members[key].remove(group)
+            if not self.members[key]:
+                del self.members[key]
+                self.outcomes.pop(key, None)
+
+    def snapshot(self, pending):
+        groups = [dict(group) for group in self.groups.values()]
+        ids = {g['capture_id'] for g in groups}
+        if len(ids) == 1:
+            for g in groups:
+                g.pop('capture_id')  # the common capture scope is sent once
+        totals = {k: sum(g[k] for g in groups) for k in self.counts}
+        return dict(totals, groups=groups, index_pending=pending,
+                    capture_id=ids.pop() if len(ids) == 1 else None)
+
+
 class CaptureIndex:
     """Index complete JSONL records from one capture, advancing in bounded batches."""
     def __init__(self):
@@ -2198,6 +2318,7 @@ class CaptureIndex:
         self.crypto_fp = ''
         self.entries = {}
         self.clocks = CaptureClocks()
+        self.quality = CellQuality()
         self.signals = {}
         self.context = {}
         self.last_nas = None
@@ -2243,19 +2364,23 @@ class CaptureIndex:
             try:
                 record = json.loads(line)
                 seq = record.get('seq') if isinstance(record, dict) else None
-                if type(seq) is not int or seq <= 0:
+                if (type(seq) is not int or seq <= 0 or
+                        not isinstance(record.get('capture_id'), (str, type(None)))):
                     continue
                 key = detail_cache_key(record)
             except (ValueError, TypeError, RecursionError):
                 continue
             eligible = not record.get('diag_observed') and (
                 record.get('layer') != 'RRC' or record.get('channel') in NAMES_RRC_CHANNELS)
+            if seq in self.entries:
+                self.quality.remove(self.entries[seq][2], *self.signals[seq])
             self.entries[seq] = (start, len(line), key, eligible)
             # Store only scalar evidence, never full raw or decoded bodies.
             meta = {k:record[k] for k in ('capture_id','rat','layer','direction','log_id','diag_observed','channel','name',
                     'diag_item_len','dropped_in_zlog','truncated','incomplete_segments','diag_ambiguous',
-                    'recv_mono_us','recv_mono_ms','source','opaque') if k in record}
+                    'recv_mono_us','recv_mono_ms','source','opaque','pci','arfcn') if k in record}
             self.signals[seq] = (meta, self.clocks.observe(record))
+            self.quality.add(key, *self.signals[seq])
             identity = record.get('capture_id')
             if cur_fp:
                 _observe_record_nas(identity, record)
@@ -2297,8 +2422,7 @@ class CaptureIndex:
                 self.last_nas = None
             if len(self.entries) > INDEX_LIMIT:
                 oldest = next(iter(self.entries))
-                self.entries.pop(oldest)
-                self.signals.pop(oldest, None)
+                self.quality.remove(self.entries.pop(oldest)[2], *self.signals.pop(oldest))
                 self.context.pop(oldest, None)
         self.pending = (self.offset >= stop or scanned == 2048) and self.offset < self.size
 
@@ -2516,6 +2640,8 @@ def decode_record_cached(record):
     key = detail_cache_key(record)
     cached = cached_detail(key)
     if cached is not None:
+        with INDEX_LOCK:
+            CAPTURE_INDEX.quality.update(key, record, cached)
         return cached, True
     try:
         with redirect_stdout(sys.stderr):
@@ -2528,7 +2654,7 @@ def decode_record_cached(record):
     except Exception as exc:
         detail = {
             "decoded": False,
-            "reason": "decoder_exception",
+            "reason": "decoder_unavailable" if isinstance(exc, ImportError) else "decoder_exception",
             "message": "解码器异常，原始信令仍可查看。",
             "error": "%s: %s" % (type(exc).__name__, exc),
         }
@@ -2556,6 +2682,8 @@ def decode_record_cached(record):
         NAME_CACHE_GEN += 1
         if len(NAME_CACHE) > NAME_CACHE_LIMIT:
             NAME_CACHE.pop(next(iter(NAME_CACHE)))
+    with INDEX_LOCK:
+        CAPTURE_INDEX.quality.update(key, record, detail)
     with STATE_LOCK:
         WORKER_STATE["decoded_records"] += 1
     return detail, False
@@ -2699,7 +2827,7 @@ def decode_names(path, limit, lane=None, *, cached_only=False):
         except FileNotFoundError:
             CAPTURE_INDEX.__init__()
             rows = []
-        pending = CAPTURE_INDEX.pending
+        quality = CAPTURE_INDEX.quality
     for key, record in misses:
         if lane is None:
             decode_record_cached(record)
@@ -2710,6 +2838,13 @@ def decode_names(path, limit, lane=None, *, cached_only=False):
         nc_gen = NAME_CACHE_GEN
     contexts = {}
     with INDEX_LOCK:
+        if CAPTURE_INDEX.quality is not quality:
+            # Capture rotated while the decode lane was busy. Do not join
+            # reused sequence numbers to the new capture's metadata.
+            return {'ok': False, 'error': 'capture_changed'}
+        summary = quality.snapshot(CAPTURE_INDEX.pending)
+        statuses = {seq: quality.status(signals[seq][0], key)
+                    for seq, key, _ in row_contexts if seq in signals}
         for seq, _, context in row_contexts:
             if context is not None:
                 identity, received, _, direction, layer, rat = context
@@ -2751,15 +2886,17 @@ def decode_names(path, limit, lane=None, *, cached_only=False):
                 metadata[str(seq)] = item
     scoped = {}
     for seq, (record, clock) in signals.items():
+        item = metadata.setdefault(str(seq), {})
+        item['decode_status'] = statuses[seq]
         if record.get('capture_id'):
-            item = metadata.setdefault(str(seq), {})
             item.update(clock, capture_id=record['capture_id'])
             scoped[seq] = record
     _link_embedded(row_contexts, name_snap, metadata, scoped)
     _link_observations(scoped, metadata)
     _attach_network(path, scoped, metadata)
     return {'ok': True, 'names': names, 'directions': directions, 'metadata': metadata,
-            'records': len(rows), 'index_pending': pending, 'cache_entries': len(DETAIL_CACHE)}
+            'records': len(rows), 'index_pending': summary['index_pending'],
+            'cell_quality': summary, 'cache_entries': len(DETAIL_CACHE)}
 
 
 def decoder_module(label, module_name):
@@ -2848,7 +2985,8 @@ def with_nas_hint(record, detail, path=None):
 def _detail_evidence(record, detail):
     # Cache entries are shared across captures: only attach window-dependent
     # fields to a copy. Do not trigger background decoding from a detail call.
-    out = dict(detail, evidence=_evidence(record, detail))
+    out = dict(detail, evidence=_evidence(record, detail),
+               decode_status=_fixed_status(record) or _decode_status(record, detail))
     seq = record.get('seq')
     if record.get('capture_id') and type(seq) is int:
         with INDEX_LOCK:
@@ -2856,7 +2994,7 @@ def _detail_evidence(record, detail):
             if entry and entry[0].get('capture_id') == record['capture_id']:
                 out.update(entry[1])
         if record.get('diag_observed') or detail.get('embedded_nas') or detail.get('radio') or record.get('layer') == 'NAS':
-            meta = decode_names(CAPTURE_PATH, 2000, cached_only=True)['metadata'].get(str(seq), {})
+            meta = decode_names(CAPTURE_PATH, 2000, cached_only=True).get('metadata', {}).get(str(seq), {})
             if meta.get('capture_id') == record['capture_id']:
                 for k in ('qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'parent_seq', 'inner_seq', 'embedded_nas', 'radio', 'candidate_parent_seq',
                           'candidate_child_index', 'candidate_name', 'observation_link', 'hint_evidence'):
@@ -2882,9 +3020,13 @@ def worker_response(command, lane):
                 'seq': sequence}
     if record.get('diag_observed') is True:
         return {'ok': True, 'record': record, 'detail': _detail_evidence(record, diag_metadata_detail(record))}
-    detail = cached_detail(detail_cache_key(record))
+    key = detail_cache_key(record)
+    detail = cached_detail(key)
     cache_hit = detail is not None
-    if not cache_hit:
+    if cache_hit:
+        with INDEX_LOCK:
+            CAPTURE_INDEX.quality.update(key, record, detail)
+    else:
         if not lane.detail_slots.acquire(blocking=False):
             return {'ok': False, 'error': 'worker_busy', 'seq': sequence}
         try:
@@ -2959,6 +3101,12 @@ def _response_frame(response):
             if radio:
                 item['radio'] = {'summary':radio['summary'], 'compact':True}
         wire = encode(response)
+    if len(wire) > MAX_RESPONSE and response.get('cell_quality', {}).get('groups'):
+        # Do not truncate groups silently or lose an otherwise usable NAMES
+        # page. A missing groups list explicitly selects the window fallback.
+        totals = dict(response['cell_quality'], groups_omitted=True)
+        totals.pop('groups')
+        wire = encode(dict(response, cell_quality=totals))
     if len(wire) > MAX_RESPONSE:
         return b'{"ok":false,"error":"response_too_large"}\n'
     return wire
