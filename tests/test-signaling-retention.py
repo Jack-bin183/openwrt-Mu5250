@@ -8,6 +8,14 @@ import unittest
 
 
 class RetentionTest(unittest.TestCase):
+    def test_message_kinds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / 'kinds'
+            subprocess.run([os.environ.get('CC', 'cc'), '-std=c99', '-Wall', '-Wextra', '-Werror',
+                            str(Path(__file__).with_name('signaling-kind.c').resolve()),
+                            '-o', binary], check=True)
+            subprocess.run([binary], check=True)
+
     def test_strategies(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -24,6 +32,14 @@ class RetentionTest(unittest.TestCase):
                     self.assertEqual(state['count'], saved)
                     self.assertEqual(state['strategy'], mode)
                     self.assertEqual(state['filtered'], 11 - saved)
+                    if mode == 'raw':
+                        self.assertNotIn('retention_v2', state)
+                    else:
+                        cats = state['retention_v2']['categories'].values()
+                        self.assertEqual(sum(c['saved'] for c in cats), saved)
+                        self.assertEqual(sum(c['bytes'] for c in cats), state['output_bytes'])
+                        self.assertEqual(sum(c['filtered'] for c in cats), 11 - saved)
+                        self.assertEqual(final['retention_v2']['aux_by_log']['B821']['aggregated'], 1)
                     self.assertEqual(state['sources']['zlog']['records'], 11)
                     self.assertEqual(state['sources']['dci']['state'], 'waiting')
                     self.assertEqual(state['sources']['aux']['state'], 'waiting')

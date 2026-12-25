@@ -143,6 +143,12 @@ const sigProfiles = {
 };
 
 const sigStrategies = { raw: '原始完整', smart: '智能精简', priority: '关键事件优先' };
+
+function updateStrategyHint(strategy, st) {
+	var hint = document.getElementById('u60-sig-strategy-hint');
+	var flow = window.U60SignalFlow;
+	if (hint) hint.textContent = flow && flow.strategyHint ? flow.strategyHint(strategy, st, _) : '';
+}
 const sigCellFields = { plmn: 'PLMN', pci: 'PCI', arfcn: 'ARFCN', index: '小区上下文' };
 
 function sigProfileStatus(st) {
@@ -417,7 +423,7 @@ return view.extend({
 		if (!window.U60SignalFlow && !document.getElementById('u60-flow-script')) {
 			var script = document.createElement('script');
 			script.id = 'u60-flow-script';
-			script.src = '/u60/sig-flow.js?v=20261224-p3f';
+			script.src = '/u60/sig-flow.js?v=20261224-p3f-r2';
 			script.onload = function() { if (document.getElementById('u60-flow')) self.updateSigPane(true); };
 			script.onerror = function() { script.remove(); };
 			document.head.appendChild(script);
@@ -620,6 +626,7 @@ return view.extend({
 		if (selStrategy) {
 			if (running && sigStrategies[st.strategy]) selStrategy.value = st.strategy;
 			selStrategy.disabled = running || this.sigBusy;
+			updateStrategyHint(running ? st.strategy : selStrategy.value, st);
 		}
 		if (selProfile && idle) {
 			if (running && sigProfiles[st.capture_profile]) {
@@ -1456,7 +1463,7 @@ return view.extend({
 						}),
 						makeFieldSelect('u60-sig-strategy', '保存策略', Object.keys(sigStrategies).map(function(key) {
 							return [ key, sigStrategies[key], key === 'smart' ];
-						})),
+						}), function() { updateStrategyHint(this.value, self.sigStatus); }),
 						makeFieldSelect('u60-sig-profile', '轮询策略', Object.keys(sigProfiles).map(function(key) {
 							var p = sigProfiles[key];
 							return [ key, p.label + ' · ' + p.wait + ' µs', key === 'eco' ];
@@ -1485,6 +1492,7 @@ return view.extend({
 				]),
 				E('div', { 'style': 'font-size:11.5px;opacity:.78;padding:0 18px 10px;line-height:1.45;' }, [
 					E('div', { 'id': 'u60-sig-mode-hint' }, [ sigModeHint('all') ]),
+					E('div', { 'id': 'u60-sig-strategy-hint' }),
 					'空闲等待留空跟随轮询策略，填写 0–5000 的整数可覆盖默认值。0 为持续轮询，功耗和发热较高。'
 				])
 			]),

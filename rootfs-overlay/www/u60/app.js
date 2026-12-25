@@ -1416,6 +1416,11 @@
     raw: ['原始完整', '不限制各类占比，仍受总记录数和文件容量限制。']
   };
 
+  function sigStrategyHint() {
+    if (sigStatus?.running && !sigStatus.strategy) return '采集器未报告保存策略。';
+    return window.U60SignalFlow?.strategyHint?.(sigStrategy, sigStatus || {}) || sigStrategies[sigStrategy][1];
+  }
+
   const sigProfiles = {
     eco: { label: '省电', wait: 1500 },
     balanced: { label: '均衡', wait: 750 },
@@ -1798,7 +1803,7 @@
       if (running && Array.isArray(sigStrategies[st.strategy])) sigStrategy = st.strategy;
       strategySel.value = sigStrategy;
       strategySel.disabled = running || sigBusy;
-      document.getElementById('sig-strategy-hint').textContent = running && !st.strategy ? '采集器未报告保存策略。' : sigStrategies[sigStrategy][1];
+      document.getElementById('sig-strategy-hint').textContent = sigStrategyHint();
     }
     const idleInput = document.getElementById('sig-idle-us');
     if (profileSel && idleInput) {
@@ -2050,7 +2055,7 @@
               ${Object.entries(sigStrategies).map(([key,[name]]) => `<option value="${key}" ${sigStrategy === key ? 'selected' : ''}>${name}</option>`).join('')}
             </select>
           </label>
-          <div id="sig-strategy-hint" class="muted">${sigStrategies[sigStrategy][1]}</div>
+          <div id="sig-strategy-hint" class="muted">${sigStrategyHint()}</div>
           <div style="margin-bottom:8px;">
             <select id="sig-mode-sel" class="ios-select" style="width:100%;padding:8px 10px;font-size:14px;" ${running ? 'disabled' : ''}>
               <option value="all" ${sigMode === 'all' ? 'selected' : ''}>模式：全量 RRC + NAS</option>
@@ -2147,7 +2152,7 @@
       document.getElementById('sig-dur-sel').onchange = (e) => { sigDur = e.target.value; };
       document.getElementById('sig-strategy-sel').onchange = (e) => {
         sigStrategy = e.target.value;
-        document.getElementById('sig-strategy-hint').textContent = sigStrategies[sigStrategy][1];
+        document.getElementById('sig-strategy-hint').textContent = sigStrategyHint();
       };
       document.getElementById('sig-profile-sel').onchange = (e) => {
         sigProfile = e.target.value;

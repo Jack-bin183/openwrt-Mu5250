@@ -6078,7 +6078,7 @@ static enum SigWriteResult sig_diag_write_observation(SigCapture *cap, FILE *out
         SigIdStats *s = sig_id_stats(cap->metrics, item->log_id);
         if (s) s->missed++;
     }
-    SigCandidate opaque = {0};
+    SigCandidate opaque = sig_opaque_candidate(&cap->retention, item->log_id, item->mono_ms);
     if (n < 0 || (size_t)n >= sizeof(line)) {
         cap->retention.dropped++;
         return SIG_WRITE_ERROR;
@@ -6693,8 +6693,8 @@ static bool sig_emit_consumer_slot(SigConsumerCtx *c, SigAssembler *nr_asm, SigA
     if (!p.payload) { p.payload = raw; p.payload_len = rlen; }
 
     SigRetention *ret = &c->cap->retention;
-    SigCandidate item = sig_classify(ret, &p);
-    if (item.repeat && sig_filter(ret, c->cap->max_records, item, 0)) return true;
+    SigCandidate item = sig_classify(ret, &p, slot->recv_mono_ms);
+    if (item.repeat && !item.first && sig_filter(ret, c->cap->max_records, item, 0)) return true;
     char *line = NULL;
     size_t line_len = 0;
     FILE *record = open_memstream(&line, &line_len);

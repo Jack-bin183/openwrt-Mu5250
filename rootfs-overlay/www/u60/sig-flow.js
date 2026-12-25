@@ -27,6 +27,27 @@ function captureCapacity(st = {}) {
   return {records, bytes, eta, timer};
 }
 
+const retentionCategories = [['paging','Paging'],['sib','SIB'],['mib','MIB'],['aux','AUX'],
+  ['measurement','测量'],['critical','关键专用信令'],['other','其他']];
+function retentionOf(st) {
+  return (st.strategy === 'smart' || st.strategy === 'priority') && st.retention_v2 &&
+    typeof st.retention_v2 === 'object' && !Array.isArray(st.retention_v2) ? st.retention_v2 : null;
+}
+
+// Before start, describe the selected policy. During capture never claim that
+// an older collector is applying the new rules without a matching status.
+function strategyHint(strategy, st = {}, t = s => s) {
+  if (strategy !== 'smart' && strategy !== 'priority') return '';
+  const smart = strategy === 'smart';
+  const base = smart ? t('Paging 和 SIB 各限 20%，为专用信令预留 40%。') :
+    t('Paging 和 SIB 各限 5%，为专用信令预留 80%。');
+  const v = strategy === st.strategy && retentionOf(st);
+  if (st.running && !v) return base;
+  const interval = v ? v.paging_interval_ms : smart ? 2000 : 5000;
+  const paging = Number.isFinite(interval) && interval > 0 ? `${t('同一小区 Paging 最短间隔')} ${interval/1000} s。` : '';
+  return base + (v ? '' : t('新版：')) + paging + t('未匹配 AUX 仅保留稀疏样本，其余聚合。首份 MIB/SIB 可在公共区内超出分类上限，不占专用预留。测量报告在专用区内单独限额。');
+}
+
 // Shared telemetry uses text nodes only. Keep disclosure controls and scroll
 // positions alive when either client polls, including while a filter is active.
 function renderCapture(root, st = {}, items = [], cellQuality, t = s => s) {
@@ -64,7 +85,8 @@ function renderCapture(root, st = {}, items = [], cellQuality, t = s => s) {
       ui.meters[k] = {row,label:add(row,'span',''),bar:add(row,'progress','')};
     }
     for (const k of ['dci','zlog','aux']) ui[k] = add(ui.sources,'div','');
-    for (const k of ['quota','capture','quality']) {
+    ui.blocked = add(box,'div','cap-alert');
+    for (const k of ['quota','storage','capture','quality']) {
       const panel = add(box,'details','cap-detail');
       ui[k] = {panel,title:add(panel,'summary',''),info:add(panel,'div','cap-info')};
     }
@@ -119,6 +141,35 @@ function renderCapture(root, st = {}, items = [], cellQuality, t = s => s) {
     quota.push(`${name} · ${t('已存 / 上限')} ${n(q.saved)} / ${n(q.quota_records)} ${t('条')} · ${bytes(q.bytes)} / ${bytes(q.quota_bytes)}`,
       metrics(q,[['repeats','重复'],['changes','变化'],['quota_filtered','配额过滤']]));
   }
+  const v = retentionOf(st);
+  const blocked = v?.first_system_blocked;
+  ui.blocked.hidden = !(Number.isFinite(blocked) && blocked > 0);
+  ui.blocked.textContent = ui.blocked.hidden ? '' : `${t('首份 MIB/SIB 保底未能保存')} ${blocked} ${t('条')}。${t('保底仅使用公共区，不占专用预留。')}`;
+  const storage = [];
+  if (v) {
+    if (Number.isFinite(v.paging_interval_ms)) quota.push(`${t('同一小区 Paging 最短间隔')} ${v.paging_interval_ms/1000} s`);
+    quota.push(metrics(v,[['paging_sampled_out','Paging 采样过滤'],['aux_aggregated','未匹配 AUX 聚合'],['measurement_filtered','测量过滤']]),
+      `${t('AUX 稀疏样本上限')} ${n(v.aux_quota_records)} ${t('条')} / ${bytes(v.aux_quota_bytes)}`,
+      `${t('测量报告上限')} ${n(v.measurement_quota_records)} ${t('条')} / ${bytes(v.measurement_quota_bytes)}`,
+      `${t('公共区内首份 MIB/SIB 保底')} ${n(v.system_hold_records)} ${t('条')} / ${bytes(v.system_hold_bytes)}`,
+      metrics(v,[['first_system_saved','首份已保存'],['first_system_blocked','保底未能保存']]),
+      t('首份 MIB/SIB 可超出分类上限，但不占专用预留。测量报告在专用区内单独限额。'));
+
+    // Use capture-wide output totals, never payload size, quotas or the visible list.
+    const share = (x,total) => Number.isFinite(x) && x >= 0 && Number.isFinite(total) && total > 0 ?
+      (100*x/total).toFixed(1)+'%' : '—';
+    const rates = retentionCategories.map(([key]) => v.categories?.[key]?.bytes_per_sec);
+    const growth = rates.every(x => Number.isFinite(x) && x >= 0) ? rates.reduce((a,b)=>a+b,0) : null;
+    for (const [key,label] of retentionCategories) {
+      const c = v.categories?.[key];
+      if (!c || typeof c !== 'object') continue;
+      const rate = Number.isFinite(c.bytes_per_sec) ? bytes(c.bytes_per_sec)+'/s' : '—';
+      storage.push(`${t(label)} · ${t('已存')} ${n(c.saved)} ${t('条')} (${share(c.saved,st.count)}) · ${t('过滤')} ${n(c.filtered)}\n`+
+        `${t('文件')} ${bytes(c.bytes)} (${share(c.bytes,st.output_bytes)}) · ${t('增长')} ${rate} (${share(c.bytes_per_sec,growth)})`);
+    }
+    if (storage.length) storage.unshift(t('占比分别按全场已存条数、输出文件字节和各类增长速率合计计算，不受列表筛选影响。'));
+  }
+  section('storage',t('实际存储占比与增长贡献'),storage);
   if (quota.length) quota.push(t('SIB 包括 BCCH_DL_SCH 和独立 SIB5，不含 MIB。主动过滤或未匹配不等于空口丢包。'));
   const strategies = {smart:'智能精简',raw:'原始完整',priority:'关键事件优先'};
   section('quota',t('保存配额与预留')+' · '+t(strategies[st.strategy] || '未知策略'),quota);
@@ -766,7 +817,7 @@ function mount(root, raw, items, status, openDetail, filterKey = '') {
   };
   ui.update();
 }
-const api = {buildFlow,source,quality,evidence,mount,renderFlow,timeline,captureCapacity,renderCapture,cellOf,cellLabel,cellOptions,matchesCell,qualityGroups};
+const api = {buildFlow,source,quality,evidence,mount,renderFlow,timeline,captureCapacity,strategyHint,renderCapture,cellOf,cellLabel,cellOptions,matchesCell,qualityGroups};
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 else global.U60SignalFlow = api;
 })(typeof window === 'undefined' ? globalThis : window);
