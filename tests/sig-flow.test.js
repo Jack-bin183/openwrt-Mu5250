@@ -1,7 +1,7 @@
 // Run with node tests/sig-flow.test.js from the repository root.
 'use strict';
 const assert = require('node:assert/strict');
-const {buildFlow,quality,source} = require('../rootfs-overlay/www/u60/sig-flow.js');
+const {buildFlow,quality,source,renderMetrics} = require('../rootfs-overlay/www/u60/sig-flow.js');
 const r = (seq, name, dir='uplink', more={}) => ({seq, capture_id:'one', recv_mono_ms:1000+seq,
   rat:'NR', layer:'RRC', direction:dir, decoded:true, name, ...more});
 const nas = (seq, name, direction='uplink', more={}) => r(seq,name,direction,{layer:'NAS',channel:'5GMM',...more});
@@ -152,8 +152,25 @@ assert(qualityGroups(cells,{...summary,groups_omitted:true}).windowOnly);
 // Dependency-free DOM fixture: ensure telemetry stays separate, updates in
 // place and falls back to the current window when the capture ID changes.
 const doc = {getElementById:()=>null,createElement:tag=>({tag,children:[],classList:{add(){}},
-  appendChild(child){this.children.push(child);},ownerDocument:doc})};
+  appendChild(child){this.children.push(child);},setAttribute(k,v){this[k]=v;},ownerDocument:doc})};
 doc.head=doc.createElement('head');
+const metricsRoot=doc.createElement('div');
+const labels={mode:'全量 RRC + NAS',bytes:'6.6 KiB',profile:'高性能',strategy:'关键事件优先'};
+const sample={count:49,global_gap_samples:73318,global_gap_p50_us:276,global_gap_p99_us:619,
+  global_gap_max_us:19299,idle_wait_us:0,dci_enabled:true,dci_records:0,
+  by_log_id:{B821:{zlog_records:48,dci_records:0,aux_records:0,diag_observed:0}}};
+renderMetrics(metricsRoot,sample,labels);
+const met=metricsRoot.__metrics, logRow=met.logs.rows[0];
+assert.deepEqual(met.timing.rows[0].cells.map(e=>e.textContent),['全局槽间隔','276','619','19,299','73,318']);
+assert.deepEqual(logRow.cells.map(e=>e.textContent),['B821','48','0','0','—','—']);
+met.detail.open=true;
+renderMetrics(metricsRoot,{...sample,errors:1,diag_enabled:true,diag_delay_p50_ms:-8,diag_delay_p99_ms:9,
+  by_log_id:{B821:{diag_observed:4,zlog_matched:4,zlog_missed:0}}},labels);
+assert(met.detail.open && met.logs.rows[0]===logRow);
+assert.deepEqual(logRow.cells.slice(4).map(e=>e.textContent),['4','0']);
+assert.match(met.diagnostics[0].value.textContent,/-8 ms/);
+renderMetrics(metricsRoot,{},labels);
+assert(met.detail.hidden && logRow.tr.hidden && met.extra.hidden);
 const root=doc.createElement('div');
 const q = {saved:2,bytes:152,quota_records:20,quota_bytes:800,repeats:1,changes:0,quota_filtered:4};
 renderCapture(root,{...status,strategy:'smart',filtered:4,unmatched:0,truncated:2,app_dropped:1,

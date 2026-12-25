@@ -48,6 +48,147 @@ function strategyHint(strategy, st = {}, t = s => s) {
   return base + (v ? '' : t('新版：')) + paging + t('未匹配 AUX 仅保留稀疏样本，其余聚合。首份 MIB/SIB 可在公共区内超出分类上限，不占专用预留。测量报告在专用区内单独限额。');
 }
 
+const metricFormat = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
+const timingNames = {global_gap:'全局槽间隔',burst_gap:'连续轮询间隔',idle_gap:'等待后间隔',
+  global_query:'全局查询',dedicated_query:'专槽查询',poll:'整轮查询'};
+
+// Keep the disclosure, table rows and scroll containers alive across polls.
+function renderMetrics(root, st, labels) {
+  if (!root) return;
+  const doc = root.ownerDocument;
+  const add = (parent, tag, cls, text) => {
+    const el = doc.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    parent.appendChild(el);
+    return el;
+  };
+  const set = (el, v) => { if (el.textContent !== v) el.textContent = v; };
+  const n = v => Number.isFinite(v) ? metricFormat.format(v) : '—';
+  let ui = root.__metrics;
+  if (!ui) {
+    if (!doc.getElementById('u60-metric-style')) {
+      const style = add(doc.head,'style');
+      style.id = 'u60-metric-style';
+      style.textContent = `
+.u60-metric{container-type:inline-size;min-width:0;max-width:100%;font:13px/1.5 system-ui,'Microsoft YaHei',sans-serif;font-variant-numeric:tabular-nums;text-align:left;white-space:normal;--ml:#8496ad38}
+.u60-metric [hidden]{display:none!important}
+.u60-metric .sm-top{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,126px),1fr));gap:1px;border:1px solid var(--ml);border-radius:9px;overflow:hidden;background:#859bb00c}
+.u60-metric .sm-value{padding:9px 14px;box-shadow:0 0 0 1px var(--ml);min-width:0;overflow-wrap:anywhere}
+.u60-metric .sm-value span,.u60-metric .sm-meta span{font-size:12px;opacity:.8}
+.u60-metric .sm-value strong{display:block;font:650 17px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin-top:2px;color:inherit}
+.u60-metric .sm-warn{background:#e78a171a;box-shadow:inset 3px 0 #d98113}
+.u60-metric .sm-meta{display:flex;flex-wrap:wrap;gap:5px 22px;margin:9px 1px;align-items:center}
+.u60-metric .sm-meta>div{display:flex;gap:7px;align-items:baseline;flex-wrap:wrap}
+.u60-metric .sm-meta b{font-weight:550;color:inherit}
+.u60-metric details{padding:0;margin:0;border:0;background:none}
+.u60-metric summary{display:list-item;cursor:pointer;list-style:revert;font-weight:650;font-size:14px;line-height:1.6;padding:6px 0;user-select:none}
+.u60-metric summary::marker{color:#159b87}
+.u60-metric .sm-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,455px),1fr));gap:14px;margin:5px 0 12px}
+.u60-metric .sm-panel{min-width:0;overflow:hidden;border:1px solid var(--ml);border-radius:9px}
+.u60-metric .sm-caption{display:flex;align-items:center;gap:8px;padding:10px 13px;font-weight:650;font-size:14px}
+.u60-metric .sm-caption:before{content:'';width:3px;height:14px;border-radius:2px;background:#159b87}
+.u60-metric .sm-caption span{font-size:12px;font-weight:400;opacity:.8;margin-left:auto}
+.u60-metric .sm-scroll{overflow-x:auto;max-width:100%}
+.u60-metric table.sm-table{display:table;width:100%;table-layout:auto;border-spacing:0;border-collapse:collapse;margin:0;padding:0;background:none;color:inherit;font:inherit;border:0;box-shadow:none}
+.u60-metric .sm-table thead{display:table-header-group}.u60-metric .sm-table tbody{display:table-row-group}
+.u60-metric .sm-table tr{display:table-row;background:none;border:none;box-shadow:none}
+.u60-metric .sm-table :is(th,td){display:table-cell;white-space:nowrap;text-align:right;vertical-align:middle;padding:7px 12px;font:inherit;line-height:1.4;color:inherit;background:none;border:0;border-top:1px solid var(--ml);font-variant-numeric:tabular-nums}
+.u60-metric .sm-table thead th{font-size:12px;font-weight:600;background:#8496ad14}
+.u60-metric .sm-table th:first-child{text-align:left;font-weight:550}
+.u60-metric .sm-time tr>:nth-child(3){background:#159b8712;font-weight:650}
+.u60-metric .sm-logs tr>:nth-child(5){border-left:1px solid var(--ml)}
+.u60-metric .sm-logs tbody th{font-family:ui-monospace,Consolas,monospace;letter-spacing:.03em}
+.u60-metric .sm-table tbody tr:hover{background:#159b8712}
+.u60-metric .sm-empty{opacity:.55}
+.u60-metric .sm-foot{font-size:12px;line-height:1.6;padding:8px 12px;border-top:1px solid var(--ml);opacity:.8}
+@container (max-width:540px){.u60-metric .sm-top{display:flex;flex-wrap:wrap}.u60-metric .sm-value{box-sizing:border-box;flex:1 1 45%}}
+@container (max-width:540px){.u60-metric .sm-grid{gap:10px}.u60-metric .sm-table :is(th,td){padding:7px 5px;font-size:12px}.u60-metric .sm-meta{gap:4px 14px}.u60-metric .sm-value{padding:7px 10px}.u60-metric .sm-value strong{font-size:16px}.u60-metric .sm-caption{padding:8px 10px}}
+`;
+    }
+    root.textContent = '';
+    root.classList.add('u60-metric');
+    const top = add(root,'div','sm-top'), meta = add(root,'div','sm-meta');
+    const detail = add(root,'details');
+    add(detail,'summary','', '采样间隔与分日志统计');
+    const grid = add(detail,'div','sm-grid');
+    const panel = (cls,title,unit,headers,note) => {
+      const box = add(grid,'div','sm-panel');
+      add(add(box,'div','sm-caption',title),'span','',unit);
+      const scroll = add(box,'div','sm-scroll');
+      const table = add(scroll,'table','sm-table '+cls);
+      table.setAttribute('aria-label',title+' · '+unit);
+      const head = add(add(table,'thead'),'tr');
+      for (const h of headers) add(head,'th','',h).scope = 'col';
+      const body = add(table,'tbody');
+      add(box,'div','sm-foot',note);
+      return {box,body,rows:[]};
+    };
+    ui = root.__metrics = {top,meta,detail,values:[],fields:[],
+      timing:panel('sm-time','采样耗时','单位：µs',['采样项','P50','P99','最大值','样本数'],
+        'P50、P99 取最近 1,024 个样本；最大值和样本数按全程统计。'),
+      logs:panel('sm-logs','分日志统计','单位：条',['日志 ID','ZLOG','DCI','AUX 明文','匹配','未匹配'],
+        '— 表示无匹配数据。未匹配不等于空口丢包。'),
+      extra:add(detail,'div','sm-meta'),diagnostics:[]};
+  }
+  const fields = (parent, slots, pairs, primary = false) => {
+    pairs = pairs.filter(Boolean);
+    parent.hidden = !pairs.length;
+    pairs.forEach(([label,text,warn],i) => {
+      if (!slots[i]) {
+        const el = add(parent,'div');
+        slots[i] = {el,key:add(el,'span'),value:add(el,primary ? 'strong' : 'b')};
+      }
+      const {el,key,value} = slots[i];
+      el.hidden = false;
+      el.className = (primary ? 'sm-value' : '') + (warn ? ' sm-warn' : '');
+      set(key,label); set(value,text);
+    });
+    for (let i=pairs.length; i<slots.length; i++) slots[i].el.hidden = true;
+  };
+  fields(ui.top,ui.values,[['输出记录',n(st.count ?? 0)+' 条'],['原始数据',labels.bytes],
+    st.global_gap_samples ? ['全局槽间隔 P99',n(st.global_gap_p99_us)+' µs'] :
+      st.poll_p99_us != null && ['轮询 P99',n(st.poll_p99_us)+' µs'],
+    st.dci_enabled && ['4G DCI',n(st.dci_records ?? 0)+' 条'],
+    st.diag_enabled && ['DIAG 观测',n(st.diag_observed ?? 0)+' 条'],
+    ['错误',n(st.errors ?? 0),st.errors > 0],
+    st.running && st.duration_sec > 0 && ['定时剩余',n(st.remaining_sec)+' 秒']],true);
+  fields(ui.meta,ui.fields,[['模式',labels.mode],labels.profile && ['轮询',labels.profile],
+    st.idle_wait_us != null && ['空闲等待',n(st.idle_wait_us)+' µs'],
+    (st.prewarm_count != null || st.prewarm_active) && [st.running && st.prewarm_active ? '采集预热中' : '采集预热',n(st.prewarm_count ?? 0)+' 次'],
+    labels.strategy && ['保存',labels.strategy],st.diag_enabled && ['已匹配',n(st.zlog_matched ?? 0)],
+    st.diag_enabled && ['未匹配',n(st.zlog_missed ?? 0)],
+    st.ring_dropped > 0 && ['环队列丢弃',n(st.ring_dropped),true],
+    st.diag_queue_dropped > 0 && ['DIAG 队列丢弃',n(st.diag_queue_dropped),true],
+    st.diag_shutdown_timeout && ['DIAG','退出超时',true]]);
+  const fill = ({box,body,rows},data) => {
+    box.hidden = !data.length;
+    data.forEach((row,i) => {
+      if (!rows[i]) {
+        const tr = add(body,'tr');
+        const cells = row.map((_,j)=>add(tr,j ? 'td':'th'));
+        cells[0].scope = 'row';
+        rows[i] = {tr,cells};
+      }
+      const {tr,cells} = rows[i];
+      tr.hidden = false;
+      row.forEach((val,j)=>{
+        set(cells[j],j ? n(val) : val);
+        cells[j].className = j && !Number.isFinite(val) ? 'sm-empty' : '';
+      });
+    });
+    for (let i=data.length;i<rows.length;i++) rows[i].tr.hidden = true;
+  };
+  fill(ui.timing,Object.keys(timingNames).filter(k=>st[k+'_samples'] > 0).map(k=>
+    [timingNames[k],st[k+'_p50_us'],st[k+'_p99_us'],st[k+'_max_us'],st[k+'_samples']]));
+  fill(ui.logs,Object.entries(st.by_log_id || {}).map(([id,x])=>[id,x.zlog_records,x.dci_records,x.aux_records,
+    x.diag_observed ? x.zlog_matched : null,x.diag_observed ? x.zlog_missed : null]));
+  fields(ui.extra,ui.diagnostics,[st.diag_enabled && st.diag_batch_max != null && ['DIAG 单次回调峰值',n(st.diag_batch_max)],
+    st.diag_enabled && st.diag_ambiguous != null && ['多候选或仅前缀匹配',n(st.diag_ambiguous)],
+    st.diag_delay_p50_ms != null && ['DIAG − ZLOG 时差',`P50 ${n(st.diag_delay_p50_ms)} ms · P99 ${n(st.diag_delay_p99_ms)} ms`]]);
+  ui.detail.hidden = ui.timing.box.hidden && ui.logs.box.hidden && ui.extra.hidden;
+}
+
 // Shared telemetry uses text nodes only. Keep disclosure controls and scroll
 // positions alive when either client polls, including while a filter is active.
 function renderCapture(root, st = {}, items = [], cellQuality, t = s => s) {
@@ -817,7 +958,7 @@ function mount(root, raw, items, status, openDetail, filterKey = '') {
   };
   ui.update();
 }
-const api = {buildFlow,source,quality,evidence,mount,renderFlow,timeline,captureCapacity,strategyHint,renderCapture,cellOf,cellLabel,cellOptions,matchesCell,qualityGroups};
+const api = {buildFlow,source,quality,evidence,mount,renderFlow,timeline,captureCapacity,strategyHint,renderCapture,renderMetrics,cellOf,cellLabel,cellOptions,matchesCell,qualityGroups};
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 else global.U60SignalFlow = api;
 })(typeof window === 'undefined' ? globalThis : window);

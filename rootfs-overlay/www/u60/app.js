@@ -1385,31 +1385,6 @@
     })[reason] || reason || '就绪 · 点击开始抓取';
   }
 
-  function sigMetricText(st) {
-    if (!st.by_log_id) return '';
-    const lines = ['耗时 µs：P50 / P99 / 最大值（样本数）'];
-    const names = { global_gap: '全局槽间隔', burst_gap: '连续轮询间隔', idle_gap: '经过等待的间隔',
-      global_query: '全局查询', dedicated_query: '专槽查询', poll: '整轮查询' };
-    for (const k of Object.keys(names)) {
-      if (!st[k + '_samples']) continue;
-      lines.push(names[k] + '：' + st[k + '_p50_us'] + ' / ' + st[k + '_p99_us'] + ' / ' +
-        st[k + '_max_us'] + '（' + st[k + '_samples'] + '）');
-    }
-    lines.push('耗时分位取最近 1024 个样本；最大值和计数为全程。');
-    if (st.diag_enabled) lines.push('单次 DIAG 回调观测峰值：' + st.diag_batch_max);
-    if (st.diag_enabled && st.diag_ambiguous != null) lines.push('已匹配中存在多候选或仅前缀匹配：' + st.diag_ambiguous);
-    if (st.diag_delay_p50_ms != null) lines.push('匹配时差 DIAG − ZLOG（ms）P50 / P99：' +
-      st.diag_delay_p50_ms + ' / ' + st.diag_delay_p99_ms);
-    lines.push('', '日志 ID：ZLOG / DCI / AUX 明文 · 匹配 / 未匹配');
-    for (const id of Object.keys(st.by_log_id)) {
-      const x = st.by_log_id[id];
-      lines.push(id + '：' + x.zlog_records + ' / ' + x.dci_records + ' / ' + x.aux_records +
-        ' · ' + (x.diag_observed ? x.zlog_matched + ' / ' + x.zlog_missed : '—'));
-    }
-    lines.push('未匹配不等于空口丢包。');
-    return lines.join('\n');
-  }
-
   const sigStrategies = {
     smart: ['智能精简', 'Paging 和 SIB 各限 20%，为专用信令预留 40%。'],
     priority: ['关键事件优先', 'Paging 和 SIB 各限 5%，为专用信令预留 80%。'],
@@ -1426,14 +1401,6 @@
     balanced: { label: '均衡', wait: 750 },
     performance: { label: '高性能', wait: 250 }
   };
-
-  function sigProfileStatus(st) {
-    const p = sigProfiles[st.capture_profile];
-    const wait = st.idle_wait_us;
-    const warming = st.prewarm_count != null || st.prewarm_active;
-    return (p ? ` · ${p.label}` : '') + (wait != null ? ` · 空闲等待 ${wait} µs` : '') +
-      (warming ? ` · ${st.running && st.prewarm_active ? '采集预热中' : '采集预热'} ${Number(st.prewarm_count || 0)} 次` : '');
-  }
 
   function sigModeLabel(mode) {
     return ({
@@ -1746,22 +1713,10 @@
         ? (st.capture_ready === false ? '正在初始化采集器' : `信令抓取运行中（${sigModeLabel(activeMode)}）`)
         : sigReasonLabel(st.reason);
     }
-    const statEl = document.getElementById('sig-live-stats');
-    if (statEl) {
-      const dci = st.dci_enabled ? ` · 4G DCI ${Number(st.dci_records || 0)} 条` : '';
-      const diag = st.diag_enabled
-        ? ` · DIAG 观测 ${Number(st.diag_observed || 0)}（匹配 ${Number(st.zlog_matched || 0)} / 仅日志头 ${Number(st.zlog_missed || 0)}）` : '';
-      const p99 = st.global_gap_samples ? ` · 全局槽间隔 P99 ${st.global_gap_p99_us} µs` : (st.poll_p99_us ? ` · 轮询 P99 ${Number(st.poll_p99_us)} µs` : '');
-      const rdrop = st.ring_dropped ? ` · 环丢弃 ${Number(st.ring_dropped)}` : '';
-      const dropped = st.diag_queue_dropped ? ` · DIAG 队列丢弃 ${Number(st.diag_queue_dropped)}` : '';
-      const shutdown = st.diag_shutdown_timeout ? ' · DIAG 退出超时' : '';
-      statEl.textContent = `模式 ${sigModeLabel(activeMode)}${sigProfileStatus(st)} · 输出 ${Number(st.count || 0)} 条记录 · 原始 ${fmtBytes(st.raw_bytes || 0)} · 错误 ${Number(st.errors || 0)}${dci}${diag}${p99}${rdrop}${dropped}${shutdown}`;
-    }
-    const metrics = document.getElementById('sig-metrics');
-    if (metrics) {
-      metrics.hidden = !st.by_log_id;
-      metrics.querySelector('pre').textContent = sigMetricText(st);
-    }
+    window.U60SignalFlow?.renderMetrics?.(document.getElementById('sig-live-stats'), st, {
+      mode: sigModeLabel(activeMode), profile: sigProfiles[st.capture_profile]?.label,
+      strategy: sigStrategies[st.strategy]?.[0], bytes: fmtBytes(st.raw_bytes || 0)
+    });
     const decEl = document.getElementById('sig-dec-pill');
     if (decEl) {
       if (st.decoder_available === false) {
@@ -2044,11 +1999,10 @@
                 <span class="sig-dot ${running ? 'live' : ''}" id="sig-live-dot"></span>
                 <h3 class="sec-title" style="margin:0;" id="sig-live-title">${esc(running ? '信令抓取运行中' : sigReasonLabel(sst.reason))}</h3>
               </div>
-              <div class="muted sig-mono" id="sig-live-stats" style="margin-top:4px;">输出 ${Number(sst.count || 0)} 条记录 · 原始 ${fmtBytes(sst.raw_bytes || 0)} · 错误 ${Number(sst.errors || 0)}</div>
-              <details id="sig-metrics" hidden><summary>采样间隔与分日志统计</summary><pre style="overflow:auto;font-size:12px;"></pre></details>
             </div>
             <span class="sig-dec-pill ${sst.decoder_warm ? 'ready' : ''}" id="sig-dec-pill">${sst.decoder_warm ? `pycrate 就绪 · 缓存 ${Number(sst.decoder_cache_entries || 0)}` : '解码预热中…'}</span>
           </div>
+          <div id="sig-live-stats" style="margin-top:10px;">输出 ${Number(sst.count || 0)} 条记录 · 原始 ${fmtBytes(sst.raw_bytes || 0)} · 错误 ${Number(sst.errors || 0)}</div>
           <div id="sig-capture"></div>
           <label class="sig-strategy">保存策略
             <select id="sig-strategy-sel" class="ios-select" aria-describedby="sig-strategy-hint" ${running || sigBusy ? 'disabled' : ''}>

@@ -111,31 +111,6 @@ function toastInfo(msg, durMs) {
 	}
 }
 
-function sigMetricText(st) {
-	if (!st.by_log_id) return '';
-	const lines = ['耗时 µs：P50 / P99 / 最大值（样本数）'];
-	const names = { global_gap: '全局槽间隔', burst_gap: '连续轮询间隔', idle_gap: '经过等待的间隔',
-		global_query: '全局查询', dedicated_query: '专槽查询', poll: '整轮查询' };
-	for (const k of Object.keys(names)) {
-		if (!st[k + '_samples']) continue;
-		lines.push(names[k] + '：' + st[k + '_p50_us'] + ' / ' + st[k + '_p99_us'] + ' / ' +
-			st[k + '_max_us'] + '（' + st[k + '_samples'] + '）');
-	}
-	lines.push('耗时分位取最近 1024 个样本；最大值和计数为全程。');
-	if (st.diag_enabled) lines.push('单次 DIAG 回调观测峰值：' + st.diag_batch_max);
-	if (st.diag_enabled && st.diag_ambiguous != null) lines.push('已匹配中存在多候选或仅前缀匹配：' + st.diag_ambiguous);
-	if (st.diag_delay_p50_ms != null) lines.push('匹配时差 DIAG − ZLOG（ms）P50 / P99：' +
-		st.diag_delay_p50_ms + ' / ' + st.diag_delay_p99_ms);
-	lines.push('', '日志 ID：ZLOG / DCI / AUX 明文 · 匹配 / 未匹配');
-	for (const id of Object.keys(st.by_log_id)) {
-		const x = st.by_log_id[id];
-		lines.push(id + '：' + x.zlog_records + ' / ' + x.dci_records + ' / ' + x.aux_records +
-			' · ' + (x.diag_observed ? x.zlog_matched + ' / ' + x.zlog_missed : '—'));
-	}
-	lines.push('未匹配不等于空口丢包。');
-	return lines.join('\n');
-}
-
 const sigProfiles = {
 	eco: { label: '省电', wait: 1500 },
 	balanced: { label: '均衡', wait: 750 },
@@ -150,14 +125,6 @@ function updateStrategyHint(strategy, st) {
 	if (hint) hint.textContent = flow && flow.strategyHint ? flow.strategyHint(strategy, st, _) : '';
 }
 const sigCellFields = { plmn: 'PLMN', pci: 'PCI', arfcn: 'ARFCN', index: '小区上下文' };
-
-function sigProfileStatus(st) {
-	const p = sigProfiles[st.capture_profile];
-	const wait = st.idle_wait_us;
-	const warming = st.prewarm_count != null || st.prewarm_active;
-	return (p ? ` · ${p.label}` : '') + (wait != null ? ` · 空闲等待 ${wait} µs` : '') +
-		(warming ? ` · ${st.running && st.prewarm_active ? '采集预热中' : '采集预热'} ${Number(st.prewarm_count || 0)} 次` : '');
-}
 
 function sigModeLabel(mode) {
 	return ({
@@ -423,7 +390,7 @@ return view.extend({
 		if (!window.U60SignalFlow && !document.getElementById('u60-flow-script')) {
 			var script = document.createElement('script');
 			script.id = 'u60-flow-script';
-			script.src = '/u60/sig-flow.js?v=20261224-p3f-r2';
+			script.src = '/u60/sig-flow.js?v=20261225-metrics';
 			script.onload = function() { if (document.getElementById('u60-flow')) self.updateSigPane(true); };
 			script.onerror = function() { script.remove(); };
 			document.head.appendChild(script);
@@ -594,23 +561,13 @@ return view.extend({
 		var activeMode = st.capture_mode || (selMode && selMode.value) || 'all';
 		if (dot) dot.className = 'u60-ns-dot' + (running ? ' live' : '');
 		if (title) title.textContent = running ? (st.capture_ready === false ? '正在初始化采集器…' : ('实时空口信令抓取运行中（' + sigModeLabel(activeMode) + '）')) : reasonText(st.reason);
-		if (stats) {
-			stats.textContent = '模式 ' + sigModeLabel(activeMode) + sigProfileStatus(st) +
-				(sigStrategies[st.strategy] ? '  ·  保存 ' + sigStrategies[st.strategy] : '') +
-				'  ·  输出 ' + Number(st.count || 0) + ' 条记录  ·  原始数据 ' + fmtBytes(st.raw_bytes) +
-				'  ·  错误 ' + Number(st.errors || 0) +
-				(st.dci_enabled ? ('  ·  4G DCI ' + Number(st.dci_records || 0) + ' 条') : '') +
-				(st.diag_enabled ? ('  ·  DIAG 观测 ' + Number(st.diag_observed || 0) + '（已匹配 ' + Number(st.zlog_matched || 0) + ' / 仅日志头 ' + Number(st.zlog_missed || 0) + '）') : '') +
-				(st.global_gap_samples ? ('  ·  全局槽间隔 P99 ' + st.global_gap_p99_us + ' µs') : (st.poll_p99_us ? ('  ·  轮询 P99 ' + Number(st.poll_p99_us) + ' µs') : '')) +
-				(st.ring_dropped ? ('  ·  环队列丢弃 ' + Number(st.ring_dropped)) : '') +
-				(st.diag_queue_dropped ? ('  ·  DIAG 队列丢弃 ' + Number(st.diag_queue_dropped)) : '') +
-				(st.diag_shutdown_timeout ? '  ·  DIAG 退出超时' : '') +
-				(running && Number(st.duration_sec || 0) > 0 ? ('  ·  剩余 ' + Number(st.remaining_sec || 0) + ' 秒') : '');
-		}
-		var metrics = document.getElementById('u60-sig-metrics');
-		if (metrics) {
-			metrics.hidden = !st.by_log_id;
-			metrics.querySelector('pre').textContent = sigMetricText(st);
+		if (window.U60SignalFlow && window.U60SignalFlow.renderMetrics) {
+			window.U60SignalFlow.renderMetrics(stats, st, {
+				mode: sigModeLabel(activeMode), profile: (sigProfiles[st.capture_profile] || {}).label,
+				strategy: sigStrategies[st.strategy], bytes: fmtBytes(st.raw_bytes || 0)
+			});
+		} else if (stats) {
+			stats.textContent = '输出 ' + Number(st.count || 0) + ' 条记录 · 原始数据 ' + fmtBytes(st.raw_bytes || 0) + ' · 错误 ' + Number(st.errors || 0);
 		}
 		if (btnToggle) {
 			btnToggle.disabled = this.sigBusy;
@@ -1438,14 +1395,10 @@ return view.extend({
 							E('span', { 'id': 'u60-sig-dot', 'class': 'u60-ns-dot' }),
 							E('span', { 'id': 'u60-sig-title' }, [ '正在读取抓取状态…' ])
 						]),
-						E('div', { 'id': 'u60-sig-stats', 'class': 'u60-ns-statline' }),
-						E('details', { 'id': 'u60-sig-metrics', 'hidden': '' }, [
-							E('summary', {}, [ '采样间隔与分日志统计' ]),
-							E('pre', { 'style': 'overflow:auto;font-size:12px;' })
-						])
 					]),
 					E('div', { 'id': 'u60-sig-dec', 'class': 'u60-ns-decbadge loading' }, [ '正在检测 pycrate 解码引擎…' ])
 				]),
+				E('div', { 'id': 'u60-sig-stats', 'style': 'margin:0 16px 8px;min-width:0;' }),
 				E('div', { 'id': 'u60-sig-prog', 'class': 'u60-ns-prog' }, [ E('span') ]),
 				E('div', { 'class': 'u60-ns-toolbar' }, [
 					E('div', { 'class': 'u60-ns-ctrl-grp' }, [
