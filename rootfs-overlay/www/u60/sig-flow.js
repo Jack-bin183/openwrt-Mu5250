@@ -51,6 +51,11 @@ function strategyHint(strategy, st = {}, t = s => s) {
 const metricFormat = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
 const timingNames = {global_gap:'全局槽间隔',burst_gap:'连续轮询间隔',idle_gap:'等待后间隔',
   global_query:'全局查询',dedicated_query:'专槽查询',poll:'整轮查询'};
+const logIdNames = {
+  B821:'NR RRC 空口', B80A:'5GMM 下行', B80B:'5GMM 上行', B800:'5GSM 下行', B801:'5GSM 上行',
+  B0C0:'LTE RRC 空口', B0EC:'LTE EMM 下行', B0ED:'LTE EMM 上行', B0E2:'LTE ESM 下行', B0E3:'LTE ESM 上行'
+};
+const formatLogId = id => { const k = String(id || '').toUpperCase(); return logIdNames[k] ? `${k} · ${logIdNames[k]}` : String(id || ''); };
 
 // Keep the disclosure, table rows and scroll containers alive across polls.
 function renderMetrics(root, st, labels) {
@@ -74,15 +79,15 @@ function renderMetrics(root, st, labels) {
 .u60-metric{container-type:inline-size;min-width:0;max-width:100%;font:13px/1.5 system-ui,'Microsoft YaHei',sans-serif;font-variant-numeric:tabular-nums;text-align:left;white-space:normal;--ml:#8496ad38}
 .u60-metric [hidden]{display:none!important}
 .u60-metric .sm-top{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,126px),1fr));gap:1px;border:1px solid var(--ml);border-radius:9px;overflow:hidden;background:#859bb00c}
-.u60-metric .sm-value{padding:9px 14px;box-shadow:0 0 0 1px var(--ml);min-width:0;overflow-wrap:anywhere}
-.u60-metric .sm-value span,.u60-metric .sm-meta span{font-size:12px;opacity:.8}
-.u60-metric .sm-value strong{display:block;font:650 17px/1.45 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin-top:2px;color:inherit}
+.u60-metric .sm-value{padding:6px 11px;box-shadow:0 0 0 1px var(--ml);min-width:0;overflow-wrap:anywhere}
+.u60-metric .sm-value span,.u60-metric .sm-meta span{font-size:11.5px;opacity:.78}
+.u60-metric .sm-value strong{display:block;font:650 15.5px/1.35 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin-top:1px;color:inherit}
 .u60-metric .sm-warn{background:#e78a171a;box-shadow:inset 3px 0 #d98113}
-.u60-metric .sm-meta{display:flex;flex-wrap:wrap;gap:5px 22px;margin:9px 1px;align-items:center}
+.u60-metric .sm-meta{display:flex;flex-wrap:wrap;gap:4px 16px;margin:5px 1px;align-items:center;font-size:12px}
 .u60-metric .sm-meta>div{display:flex;gap:7px;align-items:baseline;flex-wrap:wrap}
 .u60-metric .sm-meta b{font-weight:550;color:inherit}
 .u60-metric details{padding:0;margin:0;border:0;background:none}
-.u60-metric summary{display:list-item;cursor:pointer;list-style:revert;font-weight:650;font-size:14px;line-height:1.6;padding:6px 0;user-select:none}
+.u60-metric summary{display:list-item;cursor:pointer;list-style:revert;font-weight:600;font-size:12.5px;line-height:1.5;padding:3px 0;opacity:.88;user-select:none}
 .u60-metric summary::marker{color:#159b87}
 .u60-metric .sm-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,455px),1fr));gap:14px;margin:5px 0 12px}
 .u60-metric .sm-panel{min-width:0;overflow:hidden;border:1px solid var(--ml);border-radius:9px}
@@ -181,7 +186,7 @@ function renderMetrics(root, st, labels) {
   };
   fill(ui.timing,Object.keys(timingNames).filter(k=>st[k+'_samples'] > 0).map(k=>
     [timingNames[k],st[k+'_p50_us'],st[k+'_p99_us'],st[k+'_max_us'],st[k+'_samples']]));
-  fill(ui.logs,Object.entries(st.by_log_id || {}).map(([id,x])=>[id,x.zlog_records,x.dci_records,x.aux_records,
+  fill(ui.logs,Object.entries(st.by_log_id || {}).map(([id,x])=>[formatLogId(id),x.zlog_records,x.dci_records,x.aux_records,
     x.diag_observed ? x.zlog_matched : null,x.diag_observed ? x.zlog_missed : null]));
   fields(ui.extra,ui.diagnostics,[st.diag_enabled && st.diag_batch_max != null && ['DIAG 单次回调峰值',n(st.diag_batch_max)],
     st.diag_enabled && st.diag_ambiguous != null && ['多候选或仅前缀匹配',n(st.diag_ambiguous)],
@@ -191,57 +196,48 @@ function renderMetrics(root, st, labels) {
 
 // Shared telemetry uses text nodes only. Keep disclosure controls and scroll
 // positions alive when either client polls, including while a filter is active.
-function renderCapture(root, st = {}, items = [], cellQuality, t = s => s) {
+function renderCapture(root, st = {}, _items = [], _cellQuality, t = s => s) {
   if (!root) return;
   const doc = root.ownerDocument;
   const add = (parent, tag, cls) => {
     const el = doc.createElement(tag);
-    el.className = cls;
+    if (cls) el.className = cls;
     parent.appendChild(el);
     return el;
   };
   let ui = root.__capture;
   if (!ui) {
     if (!doc.getElementById('u60-capture-style')) {
-      const style = add(doc.head,'style','');
+      const style = add(doc.head,'style');
       style.id = 'u60-capture-style';
       style.textContent = `
-.u60-capture{font:13px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:anywhere;white-space:normal;text-align:left}
+.u60-capture{font:12.5px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:anywhere;white-space:normal;text-align:left}
 .u60-capture [hidden]{display:none!important}
-.u60-capture .cap-body{display:grid;gap:7px;margin:10px 0 14px;grid-template-columns:minmax(0,1fr)}
-.u60-capture .cap-grid{display:grid;gap:6px 12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr))}
-.u60-capture progress{display:block;width:100%;height:7px;margin:4px 0;accent-color:#159b87;border:none;border-radius:6px;background:#8195af36;overflow:hidden}
+.u60-capture .cap-body{display:grid;gap:6px;margin:6px 0 10px;grid-template-columns:minmax(0,1fr)}
+.u60-capture .cap-grid{display:grid;gap:4px 12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr))}
+.u60-capture .cap-meta{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;font-size:12px;opacity:.86}
+.u60-capture .cap-sources{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.u60-capture .cap-pill{padding:2px 8px;border-radius:999px;background:#8195af1a;font-size:11.5px;line-height:1.5}
+.u60-capture .cap-pill.cap-alert{border:1px solid #e8933266;border-left:3px solid #e89332;background:#e8933218;padding:1px 8px}
+.u60-capture progress{display:block;width:100%;height:6px;margin:3px 0 0;accent-color:#159b87;border:none;border-radius:6px;background:#8195af36;overflow:hidden}
 .u60-capture progress::-webkit-progress-bar{background:transparent}.u60-capture progress::-webkit-progress-value{background:#159b87}
-.u60-capture .cap-alert{border-left:3px solid #e89332;padding-left:7px;background:#e8933215}
-.u60-capture .cap-detail{background:#8195af14;border-radius:8px;padding:5px 9px;margin:0}
-.u60-capture summary{cursor:pointer;font-weight:600;white-space:normal;line-height:1.65}
-.u60-capture .cap-info{max-height:34vh;overflow:auto;white-space:pre-line;font-size:12px;line-height:1.7;margin-top:5px}
+.u60-capture .cap-alert{border-left:3px solid #e89332;padding:3px 8px;border-radius:4px;background:#e8933215}
 `;
     }
     root.classList.add('u60-capture');
     const box = add(root,'div','cap-body'), grid = add(box,'div','cap-grid');
-    ui = root.__capture = {box,grid,meters:{},time:add(box,'strong',''),counts:add(box,'div',''),sources:add(box,'div','cap-grid')};
+    const meta = add(box,'div','cap-meta');
+    ui = root.__capture = {box,grid,meta,meters:{},time:add(meta,'strong',''),counts:add(meta,'span',''),sources:add(meta,'div','cap-sources')};
     for (const k of ['records','bytes']) {
       const row = add(grid,'label','');
       ui.meters[k] = {row,label:add(row,'span',''),bar:add(row,'progress','')};
     }
-    for (const k of ['dci','zlog','aux']) ui[k] = add(ui.sources,'div','');
+    for (const k of ['dci','zlog','aux']) ui[k] = add(ui.sources,'span','cap-pill');
     ui.blocked = add(box,'div','cap-alert');
-    for (const k of ['quota','storage','capture','quality']) {
-      const panel = add(box,'details','cap-detail');
-      ui[k] = {panel,title:add(panel,'summary',''),info:add(panel,'div','cap-info')};
-    }
   }
   const n = x => Number.isFinite(x) ? x : '—';
   const bytes = x => !Number.isFinite(x) ? '—' : x >= 1048576 ? (x/1048576).toFixed(2)+' MiB' : x >= 1024 ? (x/1024).toFixed(1)+' KiB' : x+' B';
   const metrics = (obj, fields) => fields.filter(([k]) => obj[k] != null).map(([k,label]) => t(label)+' '+n(obj[k])).join(' · ');
-  const section = (key, title, lines) => {
-    const {panel,info,title:summary} = ui[key];
-    panel.hidden = !lines.length;
-    summary.textContent = title;
-    const text = lines.join('\n');
-    if (info.textContent !== text) info.textContent = text;
-  };
   const cap = captureCapacity(st);
   ui.grid.hidden = !cap.records && !cap.bytes;
   for (const [k,label,fmt] of [['records','记录容量',n],['bytes','文件容量',bytes]]) {
@@ -271,61 +267,13 @@ function renderCapture(root, st = {}, items = [], cellQuality, t = s => s) {
     const src = st.sources?.[k], el = ui[k];
     el.hidden = !src;
     if (!src) continue;
-    el.className = src.state === 'degraded' ? 'cap-alert' : '';
+    el.className = 'cap-pill' + (src.state === 'degraded' ? ' cap-alert' : '');
     el.textContent = [k.toUpperCase()+' '+t(states[src.state] || '未知'),n(src.records),src.reason && t(reasons[src.reason] || src.reason)].filter(x=>x || x===0).join(' · ');
   }
-  const quota = [];
-  if (st.reserve_records != null || st.reserve_bytes != null) quota.push(`${t('专用信令预留')} ${n(st.reserve_records)} ${t('条')} / ${bytes(st.reserve_bytes)}`);
-  for (const [key,name] of [['paging','Paging'],['sib','SIB']]) {
-    const q = st[key];
-    if (!q) continue;
-    quota.push(`${name} · ${t('已存 / 上限')} ${n(q.saved)} / ${n(q.quota_records)} ${t('条')} · ${bytes(q.bytes)} / ${bytes(q.quota_bytes)}`,
-      metrics(q,[['repeats','重复'],['changes','变化'],['quota_filtered','配额过滤']]));
-  }
-  const v = retentionOf(st);
-  const blocked = v?.first_system_blocked;
+  const blocked = retentionOf(st)?.first_system_blocked;
   ui.blocked.hidden = !(Number.isFinite(blocked) && blocked > 0);
   ui.blocked.textContent = ui.blocked.hidden ? '' : `${t('首份 MIB/SIB 保底未能保存')} ${blocked} ${t('条')}。${t('保底仅使用公共区，不占专用预留。')}`;
-  const storage = [];
-  if (v) {
-    if (Number.isFinite(v.paging_interval_ms)) quota.push(`${t('同一小区 Paging 最短间隔')} ${v.paging_interval_ms/1000} s`);
-    quota.push(metrics(v,[['paging_sampled_out','Paging 采样过滤'],['aux_aggregated','未匹配 AUX 聚合'],['measurement_filtered','测量过滤']]),
-      `${t('AUX 稀疏样本上限')} ${n(v.aux_quota_records)} ${t('条')} / ${bytes(v.aux_quota_bytes)}`,
-      `${t('测量报告上限')} ${n(v.measurement_quota_records)} ${t('条')} / ${bytes(v.measurement_quota_bytes)}`,
-      `${t('公共区内首份 MIB/SIB 保底')} ${n(v.system_hold_records)} ${t('条')} / ${bytes(v.system_hold_bytes)}`,
-      metrics(v,[['first_system_saved','首份已保存'],['first_system_blocked','保底未能保存']]),
-      t('首份 MIB/SIB 可超出分类上限，但不占专用预留。测量报告在专用区内单独限额。'));
-
-    // Use capture-wide output totals, never payload size, quotas or the visible list.
-    const share = (x,total) => Number.isFinite(x) && x >= 0 && Number.isFinite(total) && total > 0 ?
-      (100*x/total).toFixed(1)+'%' : '—';
-    const rates = retentionCategories.map(([key]) => v.categories?.[key]?.bytes_per_sec);
-    const growth = rates.every(x => Number.isFinite(x) && x >= 0) ? rates.reduce((a,b)=>a+b,0) : null;
-    for (const [key,label] of retentionCategories) {
-      const c = v.categories?.[key];
-      if (!c || typeof c !== 'object') continue;
-      const rate = Number.isFinite(c.bytes_per_sec) ? bytes(c.bytes_per_sec)+'/s' : '—';
-      storage.push(`${t(label)} · ${t('已存')} ${n(c.saved)} ${t('条')} (${share(c.saved,st.count)}) · ${t('过滤')} ${n(c.filtered)}\n`+
-        `${t('文件')} ${bytes(c.bytes)} (${share(c.bytes,st.output_bytes)}) · ${t('增长')} ${rate} (${share(c.bytes_per_sec,growth)})`);
-    }
-    if (storage.length) storage.unshift(t('占比分别按全场已存条数、输出文件字节和各类增长速率合计计算，不受列表筛选影响。'));
-  }
-  section('storage',t('实际存储占比与增长贡献'),storage);
-  if (quota.length) quota.push(t('SIB 包括 BCCH_DL_SCH 和独立 SIB5，不含 MIB。主动过滤或未匹配不等于空口丢包。'));
-  const strategies = {smart:'智能精简',raw:'原始完整',priority:'关键事件优先'};
-  section('quota',t('保存配额与预留')+' · '+t(strategies[st.strategy] || '未知策略'),quota);
-  const capture = Array.isArray(st.cell_capture) ? st.cell_capture : [];
-  const lines = capture.map(c => `${c.rat} · ${cellLabel(c) || t('未归属')}\n`+
-    metrics(c,[['seen','观测'],['saved','保存'],['filtered','过滤'],['truncated','截断'],['dropped','丢弃']]));
-  if (st.ungrouped_rrc != null) lines.unshift(t('未归属 RRC')+' '+n(st.ungrouped_rrc));
-  if (lines.length) lines.unshift(t('全场 RRC，仅显示已确认的 PLMN 和小区上下文。'));
-  section('capture',t('分小区采集质量')+' · '+capture.length,lines);
-  const {groups,windowOnly} = qualityGroups(items,cellQuality,st.capture_id);
-  const decoded = groups.map(c => `${c.rat || '—'} · ${cellLabel(c) || t('未归属')}\n`+
-    metrics(c,[['total','总数'],['success','成功'],['failed','失败'],['pending','待解码'],['truncated','截断或缺片'],['unknown','未知']]));
-  if (decoded.length || (!windowOnly && cellQuality.index_pending)) decoded.unshift(windowOnly ? t('仅统计当前未筛选窗口，非全场。') :
-    t('已索引记录，不受窗口筛选影响。')+' '+t(cellQuality.index_pending ? '索引中' : '索引完成'));
-  section('quality',t('分小区解析质量')+' · '+groups.length,decoded);
+  ui.meta.hidden = ui.time.hidden && ui.counts.hidden && ui.sources.hidden;
   ui.box.hidden = [...ui.box.children].every(el => el.hidden);
 }
 

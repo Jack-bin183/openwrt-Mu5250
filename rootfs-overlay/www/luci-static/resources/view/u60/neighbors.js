@@ -114,7 +114,7 @@ function toastInfo(msg, durMs) {
 const sigProfiles = {
 	eco: { label: '省电', wait: 1500 },
 	balanced: { label: '均衡', wait: 750 },
-	performance: { label: '高性能', wait: 250 }
+	performance: { label: '高性能', wait: 10 }
 };
 
 const sigStrategies = { raw: '原始完整', smart: '智能精简', priority: '关键事件优先' };
@@ -1419,14 +1419,14 @@ return view.extend({
 						}), function() { updateStrategyHint(this.value, self.sigStatus); }),
 						makeFieldSelect('u60-sig-profile', '轮询策略', Object.keys(sigProfiles).map(function(key) {
 							var p = sigProfiles[key];
-							return [ key, p.label + ' · ' + p.wait + ' µs', key === 'eco' ];
+							return [ key, p.label + ' · ' + p.wait + ' µs', key === 'performance' ];
 						}), function() {
 							document.getElementById('u60-sig-idle-us').placeholder = '默认 ' + sigProfiles[this.value].wait;
 						}),
 						E('label', { 'class': 'u60-ns-field' }, [
 							E('span', {}, [ '空闲等待（µs）' ]),
 							E('input', { 'id': 'u60-sig-idle-us', 'class': 'cbi-input-text', 'type': 'text', 'inputmode': 'numeric',
-								'placeholder': '默认 1500', 'style': 'width:112px;min-width:0;height:33px;padding:3px 9px;font-size:12.5px;' })
+								'placeholder': '默认 10', 'style': 'width:96px;min-width:0;height:33px;padding:3px 9px;font-size:12.5px;' })
 						]),
 						makeFieldSelect('u60-sig-dur', '抓取时长', [
 							[ '10', '10 秒' ], [ '30', '30 秒' ], [ '60', '60 秒', true ],
@@ -1443,10 +1443,13 @@ return view.extend({
 						E('button', { 'id': 'u60-sig-clear', 'class': 'cbi-button cbi-button-reset', 'click': function() { self.handleSigClear(); } }, [ '清空记录' ])
 					])
 				]),
-				E('div', { 'style': 'font-size:11.5px;opacity:.78;padding:0 18px 10px;line-height:1.45;' }, [
-					E('div', { 'id': 'u60-sig-mode-hint' }, [ sigModeHint('all') ]),
-					E('div', { 'id': 'u60-sig-strategy-hint' }),
-					'空闲等待留空跟随轮询策略，填写 0–5000 的整数可覆盖默认值。0 为持续轮询，功耗和发热较高。'
+				E('details', { 'style': 'font-size:11.5px;opacity:.8;padding:0 18px 8px;line-height:1.45;' }, [
+					E('summary', { 'style': 'cursor:pointer;font-weight:600;user-select:none;' }, [ '参数说明' ]),
+					E('div', { 'style': 'margin-top:4px;display:grid;gap:2px;' }, [
+						E('div', { 'id': 'u60-sig-mode-hint' }, [ sigModeHint('all') ]),
+						E('div', { 'id': 'u60-sig-strategy-hint' }),
+						E('div', {}, [ '空闲等待留空跟随轮询策略（高性能默认 10 µs），填写 0–5000 的整数可覆盖默认值；0 为持续轮询，功耗和发热较高。' ])
+					])
 				])
 			]),
 			E('div', { 'id': 'u60-sig-capture' }),

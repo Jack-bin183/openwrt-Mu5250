@@ -282,7 +282,7 @@ if (action == 'status') {
 	let mode = lc(trim('' + (body.mode ?? q.mode ?? 'all')));
 	if (!(mode in ['all', 'nas', 'rrc', 'nr', 'nr_nas', 'nr_rrc', 'lte']))
 		respond(400, { ok: false, error: 'invalid_capture_mode' });
-	let profile = lc(trim('' + (body.profile ?? q.profile ?? 'eco')));
+	let profile = lc(trim('' + (body.profile ?? q.profile ?? 'performance')));
 	let idle = '' + (body.idle_us ?? q.idle_us ?? '');
 	let strategy = lc(trim('' + (body.strategy ?? q.strategy ?? 'raw')));
 	if (!(strategy in ['raw', 'smart', 'priority']))

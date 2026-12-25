@@ -167,6 +167,7 @@ met.detail.open=true;
 renderMetrics(metricsRoot,{...sample,errors:1,diag_enabled:true,diag_delay_p50_ms:-8,diag_delay_p99_ms:9,
   by_log_id:{B821:{diag_observed:4,zlog_matched:4,zlog_missed:0}}},labels);
 assert(met.detail.open && met.logs.rows[0]===logRow);
+assert.equal(logRow.cells[0].textContent,'B821 · NR RRC 空口');
 assert.deepEqual(logRow.cells.slice(4).map(e=>e.textContent),['4','0']);
 assert.match(met.diagnostics[0].value.textContent,/-8 ms/);
 renderMetrics(metricsRoot,{},labels);
@@ -181,51 +182,17 @@ assert.match(panel.time.textContent,/容量预计剩余 10 s · 定时剩余 5 s
 assert.match(panel.counts.textContent,/主动过滤 4 · 未匹配 0 · 截断 2 · 应用丢弃 1/);
 assert.match(panel.dci.textContent,/DCI 降级 · 0 · 回调忙/);
 assert.match(panel.aux.textContent,/等待首条/);
-assert.match(panel.capture.info.textContent,/未归属 RRC 3/);
-assert.match(panel.quota.info.textContent,/独立 SIB5/);
-assert.match(panel.quota.info.textContent,/预留 40[^]*Paging[^]*SIB[^]*配额过滤 4/);
-assert.match(panel.capture.info.textContent,/C1 · 46011 · PCI 0/);
-assert.match(panel.quality.info.textContent,/索引中/);
-assert(panel.storage.panel.hidden && panel.blocked.hidden);
+assert(panel.blocked.hidden);
 assert.match(strategyHint('smart'),/20%.*40%.*2 s.*未匹配 AUX.*首份 MIB\/SIB.*测量/);
 assert.match(strategyHint('priority'),/5%.*80%.*5 s/);
 assert.equal(strategyHint('raw'),'');
 assert.doesNotMatch(strategyHint('smart',{running:true,strategy:'smart'}),/最短间隔|聚合/);
-
-const category = (saved,bytes,bytes_per_sec,filtered=0) => ({saved,bytes,bytes_per_sec,filtered});
-const categories = {paging:category(2,152,10,4),sib:category(2,152,10),mib:category(1,48,4),
-  aux:category(1,48,4,9),measurement:category(4,400,12,7),critical:category(15,1200,60),other:category(0,0,0)};
-const retention = {paging_interval_ms:2000,paging_sampled_out:3,aux_aggregated:9,aux_quota_records:5,aux_quota_bytes:200,
-  measurement_filtered:7,first_system_saved:3,first_system_blocked:1,system_hold_records:4,system_hold_bytes:160,categories};
-const smart = {...status,strategy:'smart',paging:q,sib:q,reserve_records:40,reserve_bytes:1600,retention_v2:retention};
-renderCapture(root,smart,[first],summary);
-assert(!panel.storage.panel.hidden && !panel.blocked.hidden);
+const retention = {first_system_blocked:1};
+renderCapture(root,{...status,strategy:'smart',retention_v2:retention},[first],summary);
+assert(!panel.blocked.hidden);
 assert.match(panel.blocked.textContent,/保底未能保存 1 条/);
-assert.match(panel.quota.info.textContent,/预留 40[^]*Paging 最短间隔 2 s[^]*采样过滤 3.*AUX 聚合 9.*测量过滤 7/);
-assert.match(panel.quota.info.textContent,/样本上限 5 条 \/ 200 B[^]*保底 4 条 \/ 160 B[^]*首份已保存 3/);
-const distribution = panel.storage.info.textContent;
-assert.match(distribution,/Paging · 已存 2 条 \(8\.0%\) · 过滤 4\n文件 152 B \(7\.6%\) · 增长 10 B\/s \(10\.0%\)/);
-assert.match(distribution,/SIB · 已存[^]*MIB · 已存[^]*AUX · 已存[^]*测量 · 已存[^]*关键专用信令 · 已存 15 条[^]*其他 · 已存 0 条/);
-panel.storage.panel.open=true;
-const priority = {...smart,strategy:'priority',retention_v2:{...retention,paging_interval_ms:5000,first_system_blocked:0}};
-renderCapture(root,priority,[],summary);
-assert(panel.blocked.hidden && panel.storage.panel.open);
-assert.match(panel.quota.info.textContent,/最短间隔 5 s/);
-assert.equal(panel.storage.info.textContent,distribution);
-assert.match(strategyHint('priority',{...priority,retention_v2:{...retention,paging_interval_ms:5500}}),/5\.5 s/);
-renderCapture(root,{...smart,count:0,output_bytes:0,retention_v2:{categories:{paging:category(0,0,0)}}});
-assert.match(panel.storage.info.textContent,/文件 0 B \(—\) · 增长 0 B\/s \(—\)/);
-assert.doesNotMatch(panel.storage.info.textContent+panel.quota.info.textContent,/NaN|Infinity|undefined/);
-for (const old of [{...smart,strategy:'raw'},{...smart,retention_v2:null},{...smart,retention_v2:undefined}]) {
-  renderCapture(root,old);
-  assert(panel.storage.panel.hidden && panel.blocked.hidden);
-  assert.equal(panel.storage.info.textContent+panel.blocked.textContent,'');
-  assert.doesNotMatch(panel.quota.info.textContent,/聚合|保底|最短间隔/);
-  assert.match(panel.quota.info.textContent,/预留 40[^]*独立 SIB5/);
-}
-panel.quality.panel.open=true;
+renderCapture(root,{...status,strategy:'smart',retention_v2:{first_system_blocked:0}},[],summary);
+assert(panel.blocked.hidden);
 renderCapture(root,{running:false},cells,null);
-assert(panel.time.hidden && panel.sources.hidden && panel.grid.hidden && panel.quota.panel.hidden);
-assert(panel.quality.panel.open && root.children.length===1);
-assert.match(panel.quality.info.textContent,/当前未筛选窗口/);
+assert(panel.time.hidden && panel.sources.hidden && panel.grid.hidden && panel.meta.hidden && panel.box.hidden && root.children.length===1);
 console.log('Signal flow tests passed');

@@ -1306,7 +1306,7 @@ if (cmd == 'signaling') {
 		let duration_raw = '' + (ARGV[2] ?? '60');
 		let limit_raw = '' + (ARGV[3] ?? '2000');
 		let mode_raw = lc(trim('' + (ARGV[4] ?? 'all')));
-		let profile = lc(trim('' + (ARGV[5] ?? 'eco')));
+		let profile = lc(trim('' + (ARGV[5] ?? 'performance')));
 		let idle = '' + (ARGV[6] ?? '');
 		let strategy = lc(trim('' + (ARGV[7] ?? 'raw')));
 		if (!(strategy in ['raw', 'smart', 'priority'])) {

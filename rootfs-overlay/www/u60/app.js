@@ -20,7 +20,7 @@
   let sigMode = 'all';
   let sigStrategy = 'smart';
   let sigCellQuality = null;
-  let sigProfile = 'eco';
+  let sigProfile = 'performance';
   let sigIdleUs = '';
   let sigFltRat = 'all';
   let sigFltLayer = 'all';
@@ -1399,7 +1399,7 @@
   const sigProfiles = {
     eco: { label: '省电', wait: 1500 },
     balanced: { label: '均衡', wait: 750 },
-    performance: { label: '高性能', wait: 250 }
+    performance: { label: '高性能', wait: 10 }
   };
 
   function sigModeLabel(mode) {
@@ -2009,7 +2009,6 @@
               ${Object.entries(sigStrategies).map(([key,[name]]) => `<option value="${key}" ${sigStrategy === key ? 'selected' : ''}>${name}</option>`).join('')}
             </select>
           </label>
-          <div id="sig-strategy-hint" class="muted">${sigStrategyHint()}</div>
           <div style="margin-bottom:8px;">
             <select id="sig-mode-sel" class="ios-select" style="width:100%;padding:8px 10px;font-size:14px;" ${running ? 'disabled' : ''}>
               <option value="all" ${sigMode === 'all' ? 'selected' : ''}>模式：全量 RRC + NAS</option>
@@ -2020,9 +2019,8 @@
               <option value="nr_rrc" ${sigMode === 'nr_rrc' ? 'selected' : ''}>模式：5G NR · 仅 RRC</option>
               <option value="lte" ${sigMode === 'lte' ? 'selected' : ''}>模式：仅 4G LTE</option>
             </select>
-            <div id="sig-mode-hint" class="muted" style="font-size:11.5px;margin-top:4px;line-height:1.45;">${esc(sigModeHint(sigMode))}</div>
           </div>
-          <div class="grid-2" style="margin-bottom:4px;">
+          <div class="grid-2" style="margin-bottom:6px;">
             <label style="min-width:0;">轮询策略
               <select id="sig-profile-sel" class="ios-select" style="width:100%;padding:8px;font-size:14px;" ${running || sigBusy ? 'disabled' : ''}>
                 ${Object.entries(sigProfiles).map(([key, p]) => `<option value="${key}" ${sigProfile === key ? 'selected' : ''}>${p.label} · ${p.wait} µs</option>`).join('')}
@@ -2032,7 +2030,14 @@
               <input id="sig-idle-us" class="ios-input" type="text" inputmode="numeric" style="width:100%;box-sizing:border-box;padding:8px;font-size:14px;" placeholder="默认 ${sigProfiles[sigProfile].wait}" value="${esc(sigIdleUs)}" ${running || sigBusy ? 'disabled' : ''}>
             </label>
           </div>
-          <div class="muted" style="font-size:11.5px;margin-bottom:9px;">留空跟随策略，填写 0–5000 的整数可覆盖默认值。0 为持续轮询，功耗和发热较高。</div>
+          <details class="muted" style="font-size:11.5px;margin-bottom:8px;line-height:1.45;">
+            <summary style="cursor:pointer;font-weight:600;user-select:none;">参数说明</summary>
+            <div style="margin-top:4px;display:grid;gap:3px;">
+              <div id="sig-strategy-hint">${sigStrategyHint()}</div>
+              <div id="sig-mode-hint">${esc(sigModeHint(sigMode))}</div>
+              <div>空闲等待留空跟随轮询策略（高性能默认 10 µs），填写 0–5000 的整数可覆盖默认值；0 为持续轮询，功耗和发热较高。</div>
+            </div>
+          </details>
           <div class="grid-2" style="margin-bottom:9px;">
             <select id="sig-dur-sel" class="ios-select" style="padding:8px 10px;font-size:14px;" ${running ? 'disabled' : ''}>
               <option value="10" ${sigDur === '10' ? 'selected' : ''}>时长：10 秒</option>

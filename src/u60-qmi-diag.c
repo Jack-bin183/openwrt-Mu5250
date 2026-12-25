@@ -6887,10 +6887,10 @@ cleanup:
 }
 
 static bool sig_configure_poll(SigCapture *cap, const char *profile, const char *idle) {
-    if (!profile || !*profile) profile = "eco";
+    if (!profile || !*profile) profile = "performance";
     if (!strcmp(profile, "eco")) cap->idle_us = 1500;
     else if (!strcmp(profile, "balanced")) cap->idle_us = 750;
-    else if (!strcmp(profile, "performance")) cap->idle_us = 250;
+    else if (!strcmp(profile, "performance")) cap->idle_us = 10;
     else return false;
     cap->profile = profile;
     if (idle && *idle) {
