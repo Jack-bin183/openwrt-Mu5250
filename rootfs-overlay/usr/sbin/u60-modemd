@@ -302,7 +302,7 @@ let g_sim_ef_ticks = 0;
 let prev_sim_session = null;
 let prev_current_sim = null;
 let sim_session = 'unknown';
-let current_sim = 'external';
+let current_sim = 'unknown';
 let has_external_sim = true;
 let has_internal_sim = false;
 let ext_sim_ready = false, int_sim_ready = false;
@@ -447,7 +447,7 @@ function enrich_scc_signal(scc, scc_idx, rat_qsh, base_rsrp, base_rsrq, base_sin
 function read_live_5g_env() {
 	let s5g = read_first('/tmp/run/u60-5g.env', '');
 	if (!s5g) s5g = read_first('/tmp/u60-5g.state', '');
-	let dns1 = '', dns2 = '', apn = '', pdu_type = '', iface = '', ready = false;
+	let dns1 = '', dns2 = '', apn = '', pdu_type = '', iface = '', ready = false, wds_sub = 0;
 	for (let l in split(s5g, '\n')) {
 		l = trim(l);
 		if (substr(l, 0, 10) == 'IPV4_DNS1=') dns1 = substr(l, 10);
@@ -457,10 +457,11 @@ function read_live_5g_env() {
 		else if (substr(l, 0, 4) == 'APN=') apn = trim(substr(l, 4));
 		else if (substr(l, 0, 9) == 'PDU_TYPE=') pdu_type = trim(substr(l, 9));
 		else if (substr(l, 0, 10) == 'WAN_IFACE=') iface = trim(substr(l, 10));
+		else if (substr(l, 0, 17) == 'WDS_SUBSCRIPTION=') wds_sub = int(trim(substr(l, 17)));
 		else if (l == 'READY=1') ready = true;
 	}
 	if (!iface) iface = (pdu_type == 'Ethernet') ? 'rmnet_eth0' : 'rmnet_data0';
-	return { dns1, dns2, apn, pdu_type, iface, ready };
+	return { dns1, dns2, apn, pdu_type, iface, ready, wds_sub };
 }
 
 function decode_iccid_bcd(bytes) {
@@ -478,12 +479,17 @@ function decode_iccid_bcd(bytes) {
 
 function active_sim_slot_name() {
 	if (current_sim == 'internal' || sim_session == 'internal') return 'internal';
-	return 'external';
+	if (current_sim == 'external' || sim_session == 'external') return 'external';
+	let env5 = read_live_5g_env();
+	if (env5.ready && env5.wds_sub == 2) return 'internal';
+	if (env5.ready && env5.wds_sub == 1) return 'external';
+	return 'unknown';
 }
 
 function read_sim_ef(name) {
 	if (sim_session != 'external' && sim_session != 'internal' && sim_session != 'both') return [];
 	let slot = active_sim_slot_name();
+	if (slot != 'external' && slot != 'internal') return [];
 	let raw = sh(`/usr/sbin/u60-nas-ctl uim-read-ef ${slot} ${name}`);
 	return match(raw, /^([0-9a-f]{2})+$/i) ? hex_to_bytes(raw) : [];
 }
@@ -555,7 +561,7 @@ function poll_operator_names() {
 	let mnc = plmn ? substr(plmn, 3) : cached_modem.mnc;
 	let pj = safe_json(sh(`/usr/sbin/u60-nas-ctl plmn-name '${cached_modem.mcc}' '${mnc}'`), {});
 	if (pj && pj.ok) {
-		if (active_sim_slot_name() != 'internal') {
+		if (active_sim_slot_name() != 'internal' || !cached_slow.spn) {
 			if (pj.spn && length(pj.spn) > 0) cached_slow.spn = pj.spn;
 			if (pj.spn_b2 != null && pj.spn_b2 >= 0) cached_slow.spn_b2 = pj.spn_b2;
 		}
@@ -606,9 +612,19 @@ function poll_sim_hotswap() {
 		return false; // transient lock/QRTR busy: retry next tick without disrupting data
 	}
 	sim_session      = sj.session;
-	current_sim      = (sj.current == 'external' || sj.current == 'internal' || sj.current == 'none')
-	                   ? sj.current
-	                   : ((sim_session == 'both') ? 'external' : sim_session);
+	let env5_sim     = read_live_5g_env();
+	let wds_slot     = (env5_sim.ready && env5_sim.wds_sub == 2) ? 'internal'
+	                 : ((env5_sim.ready && env5_sim.wds_sub == 1) ? 'external' : '');
+	if (sim_session == 'both' && wds_slot != '') {
+		current_sim = wds_slot;
+	} else if (sj.current == 'external' || sj.current == 'internal' || sj.current == 'none') {
+		current_sim = sj.current;
+	} else if (sim_session == 'both') {
+		let pref_sim = read_first('/data/openwrt-custom/state/sim-pref', '');
+		current_sim = (pref_sim == 'internal' || pref_sim == 'external') ? pref_sim : 'external';
+	} else {
+		current_sim = sim_session;
+	}
 	has_external_sim = !!sj.has_external;
 	has_internal_sim = !!sj.has_internal;
 	ext_card_state   = int(sj.ext_card ?? (has_external_sim ? 1 : 0));
@@ -616,14 +632,17 @@ function poll_sim_hotswap() {
 	ext_sim_ready    = !!sj.ext_ready;
 	int_sim_ready    = !!sj.int_ready;
 
-	let changed = (prev_sim_session != null && prev_sim_session != sim_session) ||
-	              (prev_current_sim != null && prev_current_sim != current_sim);
+	let sess_changed = (prev_sim_session != null && prev_sim_session != sim_session);
+	let slot_changed = (prev_current_sim != null && prev_current_sim != current_sim);
+	let changed      = sess_changed || slot_changed;
+	let need_redial  = sess_changed || (slot_changed && !(env5_sim.ready && wds_slot == current_sim));
 	prev_sim_session = sim_session;
 	prev_current_sim = current_sim;
 	if (changed) {
 		prev_iccid = '';
 		clear_sim_session_cache('initializing');
-		system('/etc/init.d/u60-5g restart >/dev/null 2>&1 &');
+		if (need_redial)
+			system('/etc/init.d/u60-5g restart >/dev/null 2>&1 &');
 	}
 
 	let prev_is_fb = (prev_iccid == 'SIM-READY' || prev_iccid == 'SIM-INT-READY' || substr(prev_iccid || '', 0, 5) == 'IMSI-');
@@ -877,54 +896,106 @@ function poll_modem_medium() {
 	}
 	if (cached_slow.sim_state != 'ready')
 		return;
-	let sig = sh('qmicli -d qrtr://3 --nas-get-signal-info');
-	let srv = sh('qmicli -d qrtr://3 --nas-get-serving-system');
-	let loc = sh('qmicli -d qrtr://3 --nas-get-cell-location-info');
-	let rfb = sh('qmicli -d qrtr://3 --nas-get-rf-band-info');
-
+	let active_slot = active_sim_slot_name();
+	if (active_slot != 'external' && active_slot != 'internal')
+		return;
+	let is_int_sim = (active_slot == 'internal');
 	let m;
-	let srv_valid = (index(srv, 'Registration state:') >= 0);
-	let raw_reg = (index(srv, "Registration state: 'registered'") >= 0);
-	let reg_denied = (index(srv, "Registration state: 'registration-denied'") >= 0);
-	let reg = raw_reg;
-	let roam = (index(srv, "Roaming status: 'on'") >= 0);
-	let mcc = (m = match(srv, /MCC:\s*'(\d+)'/)) ? m[1] : '';
-	let mnc = (m = match(srv, /MNC:\s*'(\d+)'/)) ? m[1] : '';
-	let desc = (m = match(srv, /Description:\s*'([^']*)'/)) ? m[1] : '';
-	// Parse carriers from --nas-get-rf-band-info first so RAT presence never relies on empty '5G: n/a' headers
+	let sig = '', srv = '', loc = '', rfb = '';
+	let srv_valid = false, raw_reg = false, reg_denied = false, roam = false;
+	let mcc = '', mnc = '', desc = '', np_reg_plmn = '';
 	let carriers = [];
-	let ext_sec = split(rfb, 'Band Information (Extended):')[1] || rfb;
-	let cur_c = null;
-	let bws = [];
-	let in_bw_sec = false;
-	for (let l in split(ext_sec, '\n')) {
-		if (trim(l) == 'Bandwidth:') {
-			if (cur_c) { push(carriers, cur_c); cur_c = null; }
-			in_bw_sec = true;
-			continue;
+	let rsrp = -110, rsrq = -15, sinr = 0.0, rssi = -85;
+	let np_nr_rsrp = null, np_nr_rsrq = null, np_nr_sinr = null, np_nr_rssi = null;
+	let np_lte_rsrp = null, np_lte_rsrq = null, np_lte_sinr = null, np_lte_rssi = null;
+	let nr_pci = -1, lte_pci = -1, nr_arfcn = 0, lte_arfcn = 0;
+	let pci = -1, cell_id = '', tac = '';
+
+	if (is_int_sim) {
+		// Internal SIM (Slot 2 / SECONDARY_GW): qmicli cannot issue QMI_NAS_BIND_SUBSCRIPTION (0x0045)
+		// and legacy 0x0024 ignores secondary subscription on SDX75. Query bound 0x004D/0x004F/0x0043/0x0031 via u60-nas-ctl.
+		let np = safe_json(sh('/usr/sbin/u60-nas-ctl nas-poll internal'), {});
+		srv_valid = !!np.ok;
+		raw_reg = !!np.registered;
+		reg_denied = !!np.reg_denied;
+		roam = !!np.roaming;
+		mcc = np.mcc || '';
+		mnc = np.mnc || '';
+		np_reg_plmn = np.registered_plmn || '';
+		srv = (np.has_5g ? "'5gnr' " : '') + (np.has_lte ? "'lte'" : '');
+		cell_id = np.cell_id || '';
+		tac = np.tac || '';
+		nr_arfcn = int(np.nr_arfcn || 0);
+		lte_arfcn = int(np.lte_arfcn || 0);
+		nr_pci = (np.nr_pci != null) ? int(np.nr_pci) : -1;
+		lte_pci = (np.lte_pci != null) ? int(np.lte_pci) : -1;
+		if (np.nr_rsrp != null) np_nr_rsrp = +np.nr_rsrp;
+		if (np.nr_rsrq != null) np_nr_rsrq = +np.nr_rsrq;
+		if (np.nr_sinr != null) np_nr_sinr = +np.nr_sinr;
+		if (np.nr_rssi != null) np_nr_rssi = +np.nr_rssi;
+		if (np.lte_rsrp != null) np_lte_rsrp = +np.lte_rsrp;
+		if (np.lte_rsrq != null) np_lte_rsrq = +np.lte_rsrq;
+		if (np.lte_sinr != null) np_lte_sinr = +np.lte_sinr;
+		if (np.lte_rssi != null) np_lte_rssi = +np.lte_rssi;
+		for (let nc in (np.carriers || [])) {
+			if (!nc || !nc.rat) continue;
+			push(carriers, {
+				rat: nc.rat,
+				band: normalize_band(nc.band),
+				arfcn: int(nc.arfcn || 0),
+				bandwidth_mhz: parse_bw_mhz(nc.bw)
+			});
 		}
-		if (in_bw_sec) {
-			if ((m = match(l, /Bandwidth:\s*'([^']+)'/)))
-				push(bws, parse_bw_mhz(m[1]));
-		} else {
-			if ((m = match(l, /Radio Interface:\s*'([^']+)'/))) {
-				if (cur_c) push(carriers, cur_c);
-				cur_c = { rat: m[1], band: '', arfcn: 0, bandwidth_mhz: 0 };
-			} else if (cur_c && (m = match(l, /Active Band Class:\s*'([^']+)'/))) {
-				cur_c.band = normalize_band(m[1]);
-			} else if (cur_c && (m = match(l, /Active Channel:\s*'(\d+)'/))) {
-				cur_c.arfcn = int(m[1]);
+		if (length(carriers) > 0) rfb = 'ok';
+		if (np_nr_rssi == null && np_nr_rsrp != null && np_nr_rsrq != null && np_nr_rsrp > -140 && np_nr_rsrq > -43) {
+			let est = np_nr_rsrp - np_nr_rsrq;
+			np_nr_rssi = int(est * 10.0 + (est >= 0 ? 0.5 : -0.5)) / 10.0;
+		}
+	} else {
+		sig = sh('qmicli -d qrtr://3 --nas-get-signal-info');
+		srv = sh('qmicli -d qrtr://3 --nas-get-serving-system');
+		loc = sh('qmicli -d qrtr://3 --nas-get-cell-location-info');
+		rfb = sh('qmicli -d qrtr://3 --nas-get-rf-band-info');
+
+		srv_valid = (index(srv, 'Registration state:') >= 0);
+		raw_reg = (index(srv, "Registration state: 'registered'") >= 0);
+		reg_denied = (index(srv, "Registration state: 'registration-denied'") >= 0);
+		roam = (index(srv, "Roaming status: 'on'") >= 0);
+		mcc = (m = match(srv, /MCC:\s*'(\d+)'/)) ? m[1] : '';
+		mnc = (m = match(srv, /MNC:\s*'(\d+)'/)) ? m[1] : '';
+		desc = (m = match(srv, /Description:\s*'([^']*)'/)) ? m[1] : '';
+
+		// Parse carriers from --nas-get-rf-band-info first so RAT presence never relies on empty '5G: n/a' headers
+		let ext_sec = split(rfb, 'Band Information (Extended):')[1] || rfb;
+		let cur_c = null;
+		let bws = [];
+		let in_bw_sec = false;
+		for (let l in split(ext_sec, '\n')) {
+			if (trim(l) == 'Bandwidth:') {
+				if (cur_c) { push(carriers, cur_c); cur_c = null; }
+				in_bw_sec = true;
+				continue;
+			}
+			if (in_bw_sec) {
+				if ((m = match(l, /Bandwidth:\s*'([^']+)'/)))
+					push(bws, parse_bw_mhz(m[1]));
+			} else {
+				if ((m = match(l, /Radio Interface:\s*'([^']+)'/))) {
+					if (cur_c) push(carriers, cur_c);
+					cur_c = { rat: m[1], band: '', arfcn: 0, bandwidth_mhz: 0 };
+				} else if (cur_c && (m = match(l, /Active Band Class:\s*'([^']+)'/))) {
+					cur_c.band = normalize_band(m[1]);
+				} else if (cur_c && (m = match(l, /Active Channel:\s*'(\d+)'/))) {
+					cur_c.arfcn = int(m[1]);
+				}
 			}
 		}
+		if (cur_c) push(carriers, cur_c);
+		for (let i = 0; i < length(carriers) && i < length(bws); i++)
+			carriers[i].bandwidth_mhz = bws[i];
 	}
-	if (cur_c) push(carriers, cur_c);
-	for (let i = 0; i < length(carriers) && i < length(bws); i++)
-		carriers[i].bandwidth_mhz = bws[i];
 
-	// Signal values (prefer 5G if actually present with numeric RF metrics, else LTE).
-	// Note: Qualcomm SDX75 --nas-get-signal-info emits a '5G: RSRP: n/a / SNR: n/a / RSRQ: n/a'
-	// block even when camped on pure 4G LTE; never treat 'n/a' or sentinel <= -140 dBm as active 5G!
-	let rsrp = -110, rsrq = -15, sinr = 0.0, rssi = -85;
+	let reg = raw_reg;
 	let s5_raw = split(sig, '5G:')[1] || '';
 	let sl_raw = split(split(sig, 'LTE:')[1] || '', '5G:')[0] || '';
 	let nr_rsrp = null, nr_rsrq = null, nr_sinr = null, nr_rssi = null;
@@ -940,6 +1011,10 @@ function poll_modem_medium() {
 		if ((m = match(sl_raw, /RSRQ:\s*'(-?[0-9.]+)/))) lte_rsrq = +m[1];
 		if ((m = match(sl_raw, /SNR:\s*'(-?[0-9.]+)/)))  lte_sinr = +m[1];
 		if ((m = match(sl_raw, /RSSI:\s*'(-?[0-9.]+)/))) lte_rssi = +m[1];
+	}
+	if (typeof(is_int_sim) == 'bool' && is_int_sim) {
+		nr_rsrp = np_nr_rsrp; nr_rsrq = np_nr_rsrq; nr_sinr = np_nr_sinr; nr_rssi = np_nr_rssi;
+		lte_rsrp = np_lte_rsrp; lte_rsrq = np_lte_rsrq; lte_sinr = np_lte_sinr; lte_rssi = np_lte_rssi;
 	}
 	let sig_has_5g = (nr_rsrp != null && nr_rsrp > -140) || (nr_rsrq != null && nr_rsrq > -50) || (nr_sinr != null && nr_sinr > -50);
 	let sig_has_lte = (lte_rsrp != null && lte_rsrp > -140) || (lte_rsrq != null && lte_rsrq > -50) || (lte_rssi != null && lte_rssi > -140);
@@ -980,47 +1055,46 @@ function poll_modem_medium() {
 	if ((m = match(target_sig, /SNR:\s*'(-?[0-9.]+)/)))  sinr = +m[1];
 	if ((m = match(target_sig, /RSSI:\s*'(-?[0-9.]+)/))) rssi = +m[1];
 
-	// Cell location details (finer 0.1dB RSRP/RSRQ + PCI/TAC/CellID/ARFCN)
-	let loc_nr = split(loc, 'NR5G')[1] || ((index(loc, '5GNR ARFCN') >= 0) ? loc : '');
-	let loc_lte = split(split(loc, 'Intrafrequency LTE')[1] || '', 'NR5G')[0] || ((!loc_nr && index(loc, 'EUTRA') >= 0) ? loc : '');
-	let nr_pci = -1, lte_pci = -1, nr_arfcn = 0, lte_arfcn = 0;
-	if (loc_nr != '') {
-		if ((m = match(loc_nr, /5GNR ARFCN:\s*'(\d+)'/))) nr_arfcn = int(m[1], 10);
-		if ((m = match(loc_nr, /Physical Cell ID:\s*'(\d+)'/))) nr_pci = int(m[1], 10);
-		if ((m = match(loc_nr, /RSRP:\s*'(-?[0-9.]+)/))) nr_rsrp = +m[1];
-		if ((m = match(loc_nr, /RSRQ:\s*'(-?[0-9.]+)/))) nr_rsrq = +m[1];
-		if ((m = match(loc_nr, /SNR:\s*'(-?[0-9.]+)/)))  nr_sinr = +m[1];
-	}
-	// QMI NAS --nas-get-signal-info omits RSSI on 5G SA; derive per-RB SS-RSSI (RSRP - RSRQ) matching ZTE nr5g_rssi
-	if (nr_rssi == null && nr_rsrp != null && nr_rsrq != null && nr_rsrp > -140 && nr_rsrq > -43) {
-		let est = nr_rsrp - nr_rsrq;
-		nr_rssi = int(est * 10.0 + (est >= 0 ? 0.5 : -0.5)) / 10.0;
-	}
-	if (loc_lte != '') {
-		if ((m = match(loc_lte, /EUTRA Absolute RF Channel Number:\s*'(\d+)/))) lte_arfcn = int(m[1], 10);
-		if ((m = match(loc_lte, /Physical Cell ID:\s*'(\d+)'/))) lte_pci = int(m[1], 10);
-		if ((m = match(loc_lte, /RSRP:\s*'(-?[0-9.]+)/))) lte_rsrp = +m[1];
-		if ((m = match(loc_lte, /RSRQ:\s*'(-?[0-9.]+)/))) lte_rsrq = +m[1];
-		if ((m = match(loc_lte, /RSSI:\s*'(-?[0-9.]+)/))) lte_rssi = +m[1];
-		if ((m = match(loc_lte, /SNR:\s*'(-?[0-9.]+)/)))  lte_sinr = +m[1];
+	if (!is_int_sim) {
+		// Cell location details (finer 0.1dB RSRP/RSRQ + PCI/TAC/CellID/ARFCN)
+		let loc_nr = split(loc, 'NR5G')[1] || ((index(loc, '5GNR ARFCN') >= 0) ? loc : '');
+		let loc_lte = split(split(loc, 'Intrafrequency LTE')[1] || '', 'NR5G')[0] || ((!loc_nr && index(loc, 'EUTRA') >= 0) ? loc : '');
+		if (loc_nr != '') {
+			if ((m = match(loc_nr, /5GNR ARFCN:\s*'(\d+)'/))) nr_arfcn = int(m[1], 10);
+			if ((m = match(loc_nr, /Physical Cell ID:\s*'(\d+)'/))) nr_pci = int(m[1], 10);
+			if ((m = match(loc_nr, /RSRP:\s*'(-?[0-9.]+)/))) nr_rsrp = +m[1];
+			if ((m = match(loc_nr, /RSRQ:\s*'(-?[0-9.]+)/))) nr_rsrq = +m[1];
+			if ((m = match(loc_nr, /SNR:\s*'(-?[0-9.]+)/)))  nr_sinr = +m[1];
+		}
+		if (nr_rssi == null && nr_rsrp != null && nr_rsrq != null && nr_rsrp > -140 && nr_rsrq > -43) {
+			let est = nr_rsrp - nr_rsrq;
+			nr_rssi = int(est * 10.0 + (est >= 0 ? 0.5 : -0.5)) / 10.0;
+		}
+		if (loc_lte != '') {
+			if ((m = match(loc_lte, /EUTRA Absolute RF Channel Number:\s*'(\d+)/))) lte_arfcn = int(m[1], 10);
+			if ((m = match(loc_lte, /Physical Cell ID:\s*'(\d+)'/))) lte_pci = int(m[1], 10);
+			if ((m = match(loc_lte, /RSRP:\s*'(-?[0-9.]+)/))) lte_rsrp = +m[1];
+			if ((m = match(loc_lte, /RSRQ:\s*'(-?[0-9.]+)/))) lte_rsrq = +m[1];
+			if ((m = match(loc_lte, /RSSI:\s*'(-?[0-9.]+)/))) lte_rssi = +m[1];
+			if ((m = match(loc_lte, /SNR:\s*'(-?[0-9.]+)/)))  lte_sinr = +m[1];
+		}
+		if ((m = match(loc, /Physical Cell ID:\s*'(\d+)'/))) pci = int(m[1], 10);
+		if ((m = match(loc, /Global Cell ID:\s*'(\d+)'/))) cell_id = m[1];
+		if ((m = match(loc, /Tracking Area Code:\s*'(\d+)'/))) tac = m[1];
 	}
 
 	let arfcn = (length(carriers) > 0) ? carriers[0].arfcn : 0;
-	let pci = -1, cell_id = '', tac = '';
 	if (nr_arfcn > 0) arfcn = nr_arfcn;
 	else if (lte_arfcn > 0) arfcn = lte_arfcn;
 	if (has_5g && nr_pci >= 0) pci = nr_pci;
 	else if (lte_pci >= 0) pci = lte_pci;
-	else if ((m = match(loc, /Physical Cell ID:\s*'(\d+)'/))) pci = int(m[1], 10);
-	if ((m = match(loc, /Global Cell ID:\s*'(\d+)'/))) cell_id = m[1];
-	if ((m = match(loc, /Tracking Area Code:\s*'(\d+)'/))) tac = m[1];
-	if (has_5g) {
-		if (nr_rsrp != null) rsrp = nr_rsrp;
+	if (has_5g && (nr_rsrp != null || !has_lte)) {
+		if (nr_rsrp != null) { rsrp = nr_rsrp; got_target_sig = true; }
 		if (nr_rsrq != null) rsrq = nr_rsrq;
 		if (nr_sinr != null) sinr = nr_sinr;
 		if (nr_rssi != null) rssi = nr_rssi;
 	} else if (has_lte) {
-		if (lte_rsrp != null) rsrp = lte_rsrp;
+		if (lte_rsrp != null) { rsrp = lte_rsrp; got_target_sig = true; }
 		if (lte_rsrq != null) rsrq = lte_rsrq;
 		if (lte_sinr != null) sinr = lte_sinr;
 		if (lte_rssi != null) rssi = lte_rssi;
@@ -1187,7 +1261,9 @@ function poll_modem_medium() {
 	let registered_plmn = '', serving_name = '';
 	if (reg && mcc != '' && mnc != '') {
 		let pcs = match(srv, /Full operator code info:[[:space:]]+MCC:[[:space:]]*'(\d+)'[[:space:]]+MNC:[[:space:]]*'(\d+)'[[:space:]]+MNC with PCS digit:[[:space:]]*'(yes|no)'/);
-		if (pcs && int(pcs[1], 10) == int(mcc, 10) && int(pcs[2], 10) == int(mnc, 10))
+		if (np_reg_plmn != '')
+			registered_plmn = np_reg_plmn;
+		else if (pcs && int(pcs[1], 10) == int(mcc, 10) && int(pcs[2], 10) == int(mnc, 10))
 			registered_plmn = sprintf(pcs[3] == 'yes' ? '%03d%03d' : '%03d%02d', int(mcc, 10), int(mnc, 10));
 		else if (int(mnc, 10) >= 100)
 			registered_plmn = sprintf('%03d%03d', int(mcc, 10), int(mnc, 10));
@@ -1574,21 +1650,32 @@ function poll_modem_slow() {
 	cached_slow.original_imei2 = read_first(ORIG_IMEI2, cached_slow.imei2);
 
 	// 2. Mode & Band Lock Preferences
-	let pref = sh('qmicli -d qrtr://3 --nas-get-system-selection-preference');
-	if ((m = match(pref, /Mode preference:\s*'([^']+)'/))) {
-		let mp = m[1];
-		if (index(mp, '5gnr') >= 0 && index(mp, 'lte') < 0) cached_slow.mode_pref = '5g_sa';
-		else if (index(mp, '5gnr') >= 0 && index(mp, 'umts') < 0) cached_slow.mode_pref = '5g_4g';
-		else if (index(mp, 'lte') >= 0 && index(mp, '5gnr') < 0) cached_slow.mode_pref = '4g_only';
-		else cached_slow.mode_pref = 'auto';
+	if (active_sim_slot_name() == 'internal') {
+		let npf = safe_json(sh('/usr/sbin/u60-nas-ctl nas-poll internal --with-prefs'), {});
+		if (npf && npf.ok) {
+			if (npf.mode_pref) cached_slow.mode_pref = npf.mode_pref;
+			if (npf.net_sel_mode) cached_slow.net_sel_mode = npf.net_sel_mode;
+			if (npf.lte_bands != null) cached_slow.lte_bands = npf.lte_bands;
+			if (npf.nr_sa_bands != null) cached_slow.nr_sa_bands = npf.nr_sa_bands;
+			if (npf.nr_nsa_bands != null) cached_slow.nr_nsa_bands = npf.nr_nsa_bands;
+		}
+	} else {
+		let pref = sh('qmicli -d qrtr://3 --nas-get-system-selection-preference');
+		if ((m = match(pref, /Mode preference:\s*'([^']+)'/))) {
+			let mp = m[1];
+			if (index(mp, '5gnr') >= 0 && index(mp, 'lte') < 0) cached_slow.mode_pref = '5g_sa';
+			else if (index(mp, '5gnr') >= 0 && index(mp, 'umts') < 0) cached_slow.mode_pref = '5g_4g';
+			else if (index(mp, 'lte') >= 0 && index(mp, '5gnr') < 0) cached_slow.mode_pref = '4g_only';
+			else cached_slow.mode_pref = 'auto';
+		}
+		if ((m = match(pref, /Network selection preference:\s*'([^']+)'/))) {
+			cached_slow.net_sel_mode = (index(lc(m[1]), 'manual') >= 0) ? 'manual' : 'auto';
+		}
+		if ((m = match(pref, /LTE band preference \(extended\):\s*'([^']+)'/))) cached_slow.lte_bands = m[1];
+		else if ((m = match(pref, /LTE band preference:\s*'([^']+)'/))) cached_slow.lte_bands = m[1];
+		if ((m = match(pref, /NR5G SA band preference:\s*'([^']+)'/))) cached_slow.nr_sa_bands = m[1];
+		if ((m = match(pref, /NR5G NSA band preference:\s*'([^']+)'/))) cached_slow.nr_nsa_bands = m[1];
 	}
-	if ((m = match(pref, /Network selection preference:\s*'([^']+)'/))) {
-		cached_slow.net_sel_mode = (index(lc(m[1]), 'manual') >= 0) ? 'manual' : 'auto';
-	}
-	if ((m = match(pref, /LTE band preference \(extended\):\s*'([^']+)'/))) cached_slow.lte_bands = m[1];
-	else if ((m = match(pref, /LTE band preference:\s*'([^']+)'/))) cached_slow.lte_bands = m[1];
-	if ((m = match(pref, /NR5G SA band preference:\s*'([^']+)'/))) cached_slow.nr_sa_bands = m[1];
-	if ((m = match(pref, /NR5G NSA band preference:\s*'([^']+)'/))) cached_slow.nr_nsa_bands = m[1];
 
 	if (cached_slow.sim_state != 'ready') {
 		cached_slow.hst_mode = false;

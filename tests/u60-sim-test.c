@@ -80,7 +80,25 @@ int main(void)
     cards[32]=0; count=0; /* Absent internal card */
     assert(!request(&m,GET_CARD_STATUS,NULL,0,&s) && !s.chosen[INTERNAL].valid);
     assert(select_slot(&m,&s,INTERNAL) && !count);
-    put16(cards,256);
+
+    /* Issue #59: both cards active, then external card (slot 0) is unplugged.
+     * Even if MPSS temporarily leaves stale gw[0]=0x0000 while card_state[0]=0,
+     * state/current_card must resolve cleanly to "internal" without poisoning unexpected. */
+    cards[9] = 0;  /* External card absent */
+    cards[32] = 1; /* Internal card present */
+    put16(cards, 0x0000);
+    put16(cards + 4, 0x0100);
+    assert(!request(&m, GET_CARD_STATUS, NULL, 0, &s));
+    assert(!s.unexpected && !strcmp(state(&s), "internal") && !strcmp(current_card(&s), "internal"));
+    put16(cards, UNASSIGNED);
+    assert(!request(&m, GET_CARD_STATUS, NULL, 0, &s));
+    assert(!s.unexpected && !strcmp(state(&s), "internal") && !strcmp(current_card(&s), "internal"));
+
+    /* Cross-slot GW mapping on a present card must still flag unexpected -> "unknown". */
+    cards[9] = 1;
+    cards[32] = 0;
+    put16(cards + 4, UNASSIGNED);
+    put16(cards, 256);
     assert(!request(&m,GET_CARD_STATUS,NULL,0,&s) && !strcmp(state(&s),"unknown"));
     for (size_t i=0;i<sizeof(cards);++i) assert(!parse_status((struct bytes){cards,i},&s));
     puts("offline UIM fixtures passed");

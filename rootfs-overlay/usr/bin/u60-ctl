@@ -2015,15 +2015,25 @@ if (cmd == 'signaling') {
 					`  /etc/init.d/u60-5g stop >/dev/null 2>&1 || :; ` +
 					`  sa_ok=0; i=0; while [ $i -lt 4 ]; do ` +
 					`    sleep 1; i=$((i + 1)); ` +
-					`    ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
-					`    if printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''"; then sa_ok=1; break; fi; ` +
+					`    if [ "$(/usr/sbin/u60-sim current 2>/dev/null || :)" = "internal" ]; then ` +
+					`      np="$(/usr/sbin/u60-nas-ctl nas-poll internal 2>/dev/null || :)"; ` +
+					`      if printf "%s\\n" "$np" | grep -q "\\"registered\\":true" && printf "%s\\n" "$np" | grep -q "\\"has_5g\\":true" && ! printf "%s\\n" "$np" | grep -q "\\"has_lte\\":true"; then sa_ok=1; break; fi; ` +
+					`    else ` +
+					`      ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
+					`      if printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''"; then sa_ok=1; break; fi; ` +
+					`    fi; ` +
 					`  done; ` +
 					`  if [ "$sa_ok" = "0" ]; then ` +
 					`    /usr/sbin/u60-nas-ctl set-mode 5g_sa >/dev/null 2>&1 || :; ` +
 					`    i=0; while [ $i -lt 5 ]; do ` +
 					`      sleep 1; i=$((i + 1)); ` +
-					`      ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
-					`      printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''" && break; ` +
+					`      if [ "$(/usr/sbin/u60-sim current 2>/dev/null || :)" = "internal" ]; then ` +
+					`        np="$(/usr/sbin/u60-nas-ctl nas-poll internal 2>/dev/null || :)"; ` +
+					`        printf "%s\\n" "$np" | grep -q "\\"registered\\":true" && printf "%s\\n" "$np" | grep -q "\\"has_5g\\":true" && break; ` +
+					`      else ` +
+					`        ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
+					`        printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''" && break; ` +
+					`      fi; ` +
 					`    done; ` +
 					`    [ "${orig_m}" != "5g_sa" ] && /usr/sbin/u60-nas-ctl set-mode ${orig_m} >/dev/null 2>&1 || :; ` +
 					`    sleep 1; ` +
@@ -2091,15 +2101,25 @@ if (cmd == 'signaling') {
 				`    /etc/init.d/u60-5g stop >/dev/null 2>&1 || :; ` +
 				`    sa_ok=0; i=0; while [ $i -lt 4 ]; do ` +
 				`      sleep 1; i=$((i + 1)); ` +
-				`      ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
-				`      if printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''"; then sa_ok=1; break; fi; ` +
+				`      if [ "$(/usr/sbin/u60-sim current 2>/dev/null || :)" = "internal" ]; then ` +
+				`        np="$(/usr/sbin/u60-nas-ctl nas-poll internal 2>/dev/null || :)"; ` +
+				`        if printf "%s\\n" "$np" | grep -q "\\"registered\\":true" && printf "%s\\n" "$np" | grep -q "\\"has_5g\\":true" && ! printf "%s\\n" "$np" | grep -q "\\"has_lte\\":true"; then sa_ok=1; break; fi; ` +
+				`      else ` +
+				`        ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
+				`        if printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''"; then sa_ok=1; break; fi; ` +
+				`      fi; ` +
 				`    done; ` +
 				`    if [ "$sa_ok" = "0" ]; then ` +
 				`      /usr/sbin/u60-nas-ctl set-mode 5g_sa >/dev/null 2>&1 || :; ` +
 				`      i=0; while [ $i -lt 4 ]; do ` +
 				`        sleep 1; i=$((i + 1)); ` +
-				`        ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
-				`        printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''" && break; ` +
+				`        if [ "$(/usr/sbin/u60-sim current 2>/dev/null || :)" = "internal" ]; then ` +
+				`          np="$(/usr/sbin/u60-nas-ctl nas-poll internal 2>/dev/null || :)"; ` +
+				`          printf "%s\\n" "$np" | grep -q "\\"registered\\":true" && printf "%s\\n" "$np" | grep -q "\\"has_5g\\":true" && break; ` +
+				`        else ` +
+				`          ss="$(qmicli -d qrtr://3 --nas-get-serving-system 2>/dev/null || :)"; ` +
+				`          printf "%s\\n" "$ss" | grep -q "Registration state: '\''registered'\''" && printf "%s\\n" "$ss" | grep -q "\\[0\\]: '\''5gnr'\''" && break; ` +
+				`        fi; ` +
 				`      done; ` +
 				`      [ "${rest_mode}" != "5g_sa" ] && /usr/sbin/u60-nas-ctl set-mode ${rest_mode} >/dev/null 2>&1 || :; ` +
 				`      sleep 1; ` +
