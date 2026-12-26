@@ -1012,7 +1012,7 @@ function poll_modem_medium() {
 		if ((m = match(sl_raw, /SNR:\s*'(-?[0-9.]+)/)))  lte_sinr = +m[1];
 		if ((m = match(sl_raw, /RSSI:\s*'(-?[0-9.]+)/))) lte_rssi = +m[1];
 	}
-	if (typeof(is_int_sim) == 'bool' && is_int_sim) {
+	if (type(is_int_sim) == 'bool' && is_int_sim) {
 		nr_rsrp = np_nr_rsrp; nr_rsrq = np_nr_rsrq; nr_sinr = np_nr_sinr; nr_rssi = np_nr_rssi;
 		lte_rsrp = np_lte_rsrp; lte_rsrq = np_lte_rsrq; lte_sinr = np_lte_sinr; lte_rssi = np_lte_rssi;
 	}
