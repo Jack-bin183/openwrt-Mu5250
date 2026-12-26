@@ -28,7 +28,7 @@ class SignalingDecodeTest(unittest.TestCase):
             struct.pack_into('<HQI',raw,19,0,(net << 36) | nci,420000)
             r = dict(version=26,rat='NR',log_id='B821',pci=0,arfcn=420000,raw_hex=raw.hex(),capture_id='test')
             return ctx.observe(dict(r, **kwargs)).get('radio_context')
-        self.assertEqual(make(0x64f011,123456),dict(index=1,plmn='46011',pci=0,arfcn=420000,source='b821_v26'))
+        self.assertEqual(make(0x64f011,123456),dict(index=1,rat='NR',plmn='46011',pci=0,arfcn=420000,source='b821_v26'))
         self.assertEqual(make(0x64f011,123457)['index'],2)
         self.assertEqual(make(0x64f000,123456)['plmn'],'46000')
         self.assertEqual(make(0x64f011,123457,capture_id='next')['index'],1)
@@ -36,6 +36,87 @@ class SignalingDecodeTest(unittest.TestCase):
         for alt in ({'opaque':True},{'version':28},{'pci':5},{'raw_hex':'zz'}):
             self.assertIsNone(make(0x64f011,1,**alt))
         self.assertIsNone(make(0xffffff,123456))
+
+    def test_cell_quality_groups_are_exact_and_independent_of_page(self):
+        names = DECODER['decode_names']
+        def nr(seq, net, nci):
+            raw = bytearray(47)
+            struct.pack_into('<HH', raw, 0, 47, 0xb821)
+            struct.pack_into('<I', raw, 12, 26)
+            struct.pack_into('<HQI', raw, 19, 0, (net << 36) | nci, 420000)
+            return dict(seq=seq, capture_id='a', layer='RRC', version=26, rat='NR', log_id='B821',
+                        pci=0, arfcn=420000, raw_hex=raw.hex(), channel='DL_DCCH', payload_hex='01')
+        first = nr(1, 0x64f011, 123456)
+        rows = [first, nr(2, 0x64f011, 123457), nr(3, 0x64f000, 123456),
+                dict(first, seq=4, truncated=True), dict(first, seq=5, layer='NAS'),
+                dict(first, seq=6, version=28), dict(first, seq=7, version=28, arfcn=420001),
+                dict(first, seq=8, rat='LTE', arfcn=200, incomplete_segments=True),
+                dict(first, seq=9, diag_observed=True), dict(first, seq=10, pci=-1),
+                dict(first, seq=11, opaque=True), dict(first, seq=12, pci=False)]
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(names.__globals__,
+                CAPTURE_INDEX=DECODER['CaptureIndex'](), NAME_CACHE={}, DETAIL_CACHE={}, DETAIL_CACHE_BYTES=0,
+                decode_rrc=lambda r: dict(decoded=True, nas_encrypted=True)):
+            path = Path(tmp) / 'capture.jsonl'
+            path.write_bytes(b''.join(json.dumps(r).encode() + b'\n' for r in rows))
+            page = names(path, 1, cached_only=True)
+            self.assertEqual(page['records'], 1)
+            q = page['cell_quality']
+            self.assertEqual((q['capture_id'], q['total'], q['pending'], q['unknown'], q['truncated']),
+                             ('a', 12, 8, 2, 2))
+            self.assertNotIn('123456', json.dumps(q))
+            self.assertEqual([(g['index'], g['plmn'], g['total']) for g in q['groups'] if g['index']],
+                             [(1, '46011', 2), (2, '46011', 1), (3, '46000', 1)])
+            self.assertEqual([(g['rat'], g['pci'], g['arfcn']) for g in q['groups'] if g['source'] == 'rrc'],
+                             [('NR', 0, 420000), ('NR', 0, 420001), ('LTE', 0, 200)])
+            self.assertEqual(next(g for g in q['groups'] if g['source'] == 'unknown')['total'], 5)
+            DECODER['decode_record_cached'](first)
+            full = names(path, 20, cached_only=True)
+            self.assertEqual(full['cell_quality']['success'], 5)
+            self.assertEqual(q['success'], 0)  # earlier snapshot was not mutated
+            self.assertEqual(full['metadata']['2']['decode_status'], 'success')
+            self.assertEqual(full['metadata']['4']['decode_status'], 'truncated')
+            self.assertNotIn('radio_context', full['metadata']['5'])
+            self.assertEqual(full['metadata']['5']['decode_status'], 'pending')
+            self.assertEqual(full['metadata']['11']['decode_status'], 'unknown')
+
+    def test_cell_quality_batched_progress_cache_eviction_and_rotation(self):
+        names = DECODER['decode_names']
+        rows = [dict(seq=i, capture_id='a', rat='NR', layer='NAS', payload_hex='%02x' % i)
+                for i in range(1, 7)]
+        results = [dict(decoded=True), dict(decoded=False), dict(decoded=True, nas_encrypted=True),
+                   dict(decoded=False, reason='unsupported_nas_rat'), dict(decoded=False, reason='decoder_exception')]
+        index = DECODER['CaptureIndex']()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(names.__globals__,
+                CAPTURE_INDEX=index, NAME_CACHE={}, NAME_CACHE_LIMIT=1, CACHE_LIMIT=1,
+                DETAIL_CACHE={}, DETAIL_CACHE_BYTES=0, INDEX_BATCH=1,
+                decode_nas=lambda r: results[r['seq'] - 1]):
+            path = Path(tmp) / 'capture.jsonl'
+            path.write_bytes(b''.join(json.dumps(r).encode() + b'\n' for r in rows))
+            for i in range(1, 7):
+                q = names(path, 1, cached_only=True)['cell_quality']
+                self.assertEqual((q['total'], q['index_pending']), (i, i < 6))
+            for record in rows[:5]:
+                DECODER['decode_record_cached'](record)
+            with patch.dict(names.__globals__, detail_cache_key=lambda _: self.fail('rescan')):
+                q = names(path, 1, cached_only=True)['cell_quality']
+                self.assertEqual((q['total'], q['success'], q['failed'], q['unknown'], q['pending']), (6, 1, 2, 2, 1))
+                self.assertEqual(names(path, 6, cached_only=True)['metadata']['1']['decode_status'], 'success')
+            with path.open('ab') as f:
+                f.write(json.dumps(dict(rows[0], seq=7)).encode() + b'\n')
+            self.assertEqual(names(path, 1, cached_only=True)['cell_quality']['success'], 2)
+            path.write_bytes(json.dumps(dict(rows[-1], capture_id='b')).encode() + b'\n')
+            q = names(path, 1, cached_only=True)['cell_quality']
+            self.assertEqual((q['capture_id'], q['total'], q['pending'], q['failed']), ('b', 1, 1, 0))
+
+    def test_cell_quality_oversized_groups_preserve_page_and_totals(self):
+        frame = DECODER['_response_frame']
+        response = dict(ok=True, metadata={'1': dict(decode_status='pending')},
+                        cell_quality=dict(total=100, pending=100, groups=[{'pci': i} for i in range(100)]))
+        with patch.dict(frame.__globals__, MAX_RESPONSE=512):
+            out = json.loads(frame(response))
+        self.assertEqual(out['metadata'], response['metadata'])
+        self.assertEqual(out['cell_quality'], dict(total=100, pending=100, groups_omitted=True))
+        self.assertEqual(len(response['cell_quality']['groups']), 100)
 
     def test_nr_periodic_report_never_links_another_cell(self):
         rr=DECODER['_radio_report_rule']({'reportConfigId':4,'reportConfig':{'choice':'reportConfigNR',
@@ -323,7 +404,7 @@ class SignalingDecodeTest(unittest.TestCase):
             path = Path(tmp) / 'capture.jsonl'
             path.write_text(json.dumps(dict(seq=7, rat='NR', layer='NAS', payload_hex='2e0307d324')) + '\n')
             result = DECODER['decode_names'](path, 4)
-            self.assertEqual(result['metadata']['7'], dict(psi=3, pti=7, cause_code=36,
+            self.assertEqual(result['metadata']['7'], dict(psi=3, pti=7, cause_code=36, decode_status='success',
                                                             cause_text='Regular deactivation'))
 
     def test_command_framing(self):
@@ -554,6 +635,76 @@ class SignalingDecodeTest(unittest.TestCase):
                     self.assertEqual(res["metadata"]["2"]["inferred_name"], "可能是 Security Mode Complete")
             finally:
                 lane.close()
+
+    def test_embedded_lte_mrdc_nr_rrc_container(self):
+        from pycrate_asn1dir import RRCLTE, RRCNR
+        nas = bytes.fromhex("7e00670100062e0101c10000")
+        nr = RRCNR.NR_RRC_Definitions.UL_DCCH_Message
+        nr.set_val({"message": ("c1", ("ulInformationTransfer", {"criticalExtensions": (
+            "ulInformationTransfer", {"dedicatedNAS-Message": nas})}))})
+        nr_bytes = nr.to_uper()
+        mrdc = RRCLTE.EUTRA_RRC_Definitions.UL_DCCH_Message
+        ies = {"ul-DCCH-MessageNR-r15": nr_bytes}
+        crit = {"criticalExtensions": ("c1", ("ulInformationTransferMRDC-r15", ies))}
+        mrdc.set_val({"message": ("messageClassExtension", ("c2", ("ulInformationTransferMRDC-r15", crit)))})
+        rec = dict(rat="LTE", layer="RRC", channel="UL_DCCH", direction="uplink",
+                   payload_hex=mrdc.to_uper().hex())
+        detail = DECODER["decode_rrc"](rec)
+        self.assertTrue(detail["decoded"])
+        self.assertIn("ulInformationTransferMRDC", detail["name"])
+        self.assertIn("NR ulInformationTransfer", detail["name"])
+        child = detail["embedded_nr_rrc"][0]
+        self.assertTrue(child["decoded"])
+        self.assertEqual(child["name"], "ulInformationTransfer")
+        self.assertEqual(child["field"], "ul-DCCH-MessageNR-r15")
+        self.assertIn("Embedded NR RRC #1", detail["text"])
+        comment = DECODER["_format_pcapng_comment"](rec, detail)
+        self.assertIn("embeddedNR=ulInformationTransfer", comment)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "nr_in_lte.jsonl")
+            path.write_text(json.dumps(dict(rec, seq=1, capture_id="c")) + "\n")
+            out = io.StringIO()
+            self.assertEqual(DECODER["export_decoded_jsonl"](str(path), out), 1)
+            exported = json.loads(out.getvalue())
+            self.assertEqual(exported["embedded_nr_rrc"][0]["name"], "ulInformationTransfer")
+        # A malformed container must not break the successfully decoded LTE outer.
+        bad = RRCLTE.EUTRA_RRC_Definitions.UL_DCCH_Message
+        bad_ies = {"ul-DCCH-MessageNR-r15": b""}
+        bad_crit = {"criticalExtensions": ("c1", ("ulInformationTransferMRDC-r15", bad_ies))}
+        bad.set_val({"message": ("messageClassExtension", ("c2", ("ulInformationTransferMRDC-r15", bad_crit)))})
+        bad_detail = DECODER["decode_rrc"](dict(rec, payload_hex=bad.to_uper().hex()))
+        self.assertTrue(bad_detail["decoded"])
+        self.assertFalse(bad_detail["embedded_nr_rrc"][0]["decoded"])
+        self.assertEqual(bad_detail["embedded_nr_rrc"][0]["reason"], "nr_rrc_decode_failed")
+
+    def test_nbiot_rrc_channels_decode(self):
+        from pycrate_asn1dir import RRCLTE
+        B = RRCLTE.NBIOT_RRC_Definitions
+        pdu = B.UL_DCCH_Message_NB
+        pdu.set_val({"message": ("c1", ("ulInformationTransfer-r13", {
+            "criticalExtensions": ("ulInformationTransfer-r13", {
+                "dedicatedInfoNAS-r13": bytes.fromhex("07415b")})}))})
+        detail = DECODER["decode_rrc"](dict(rat="LTE", layer="RRC", channel="UL_DCCH_NB",
+                                             direction="uplink", payload_hex=pdu.to_uper().hex()))
+        self.assertTrue(detail["decoded"])
+        self.assertEqual(detail["name"], "ulInformationTransfer-r13")
+        page = B.PCCH_Message_NB
+        page.set_val({"message": ("c1", ("paging-r13", {}))})
+        d2 = DECODER["decode_rrc"](dict(rat="LTE", layer="RRC", channel="PCCH_NB",
+                                        payload_hex=page.to_uper().hex()))
+        self.assertTrue(d2["decoded"])
+        self.assertEqual(d2["name"], "paging-r13")
+
+    def test_unknown_lte_channel_falls_back_to_root_messages(self):
+        payload = "080069bef56df778003ae91010170700"
+        detail = DECODER["decode_rrc"](dict(rat="LTE", layer="RRC", channel="UNKNOWN",
+                                            direction="downlink", payload_hex=payload))
+        self.assertTrue(detail["decoded"])
+        self.assertEqual(detail["asn1_type"], "DL_DCCH_Message")
+        self.assertIn("Security mode command", detail["name"])
+        bad = DECODER["decode_rrc"](dict(rat="LTE", layer="RRC", channel="UNKNOWN", payload_hex="ffffffff"))
+        self.assertFalse(bad["decoded"])
+        self.assertEqual(bad["reason"], "unsupported_rrc_channel")
 
     def test_crypto_3gpp_vectors(self):
         nc = DECODER["NAS_CRYPTO"]

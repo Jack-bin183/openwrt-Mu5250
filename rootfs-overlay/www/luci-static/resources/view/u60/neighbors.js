@@ -111,44 +111,20 @@ function toastInfo(msg, durMs) {
 	}
 }
 
-function sigMetricText(st) {
-	if (!st.by_log_id) return '';
-	const lines = ['耗时 µs：P50 / P99 / 最大值（样本数）'];
-	const names = { global_gap: '全局槽间隔', burst_gap: '连续轮询间隔', idle_gap: '经过等待的间隔',
-		global_query: '全局查询', dedicated_query: '专槽查询', poll: '整轮查询' };
-	for (const k of Object.keys(names)) {
-		if (!st[k + '_samples']) continue;
-		lines.push(names[k] + '：' + st[k + '_p50_us'] + ' / ' + st[k + '_p99_us'] + ' / ' +
-			st[k + '_max_us'] + '（' + st[k + '_samples'] + '）');
-	}
-	lines.push('耗时分位取最近 1024 个样本；最大值和计数为全程。');
-	if (st.diag_enabled) lines.push('单次 DIAG 回调观测峰值：' + st.diag_batch_max);
-	if (st.diag_enabled && st.diag_ambiguous != null) lines.push('已匹配中存在多候选或仅前缀匹配：' + st.diag_ambiguous);
-	if (st.diag_delay_p50_ms != null) lines.push('匹配时差 DIAG − ZLOG（ms）P50 / P99：' +
-		st.diag_delay_p50_ms + ' / ' + st.diag_delay_p99_ms);
-	lines.push('', '日志 ID：ZLOG / DCI / AUX 明文 · 匹配 / 未匹配');
-	for (const id of Object.keys(st.by_log_id)) {
-		const x = st.by_log_id[id];
-		lines.push(id + '：' + x.zlog_records + ' / ' + x.dci_records + ' / ' + x.aux_records +
-			' · ' + (x.diag_observed ? x.zlog_matched + ' / ' + x.zlog_missed : '—'));
-	}
-	lines.push('未匹配不等于空口丢包。');
-	return lines.join('\n');
-}
-
 const sigProfiles = {
 	eco: { label: '省电', wait: 1500 },
 	balanced: { label: '均衡', wait: 750 },
-	performance: { label: '高性能', wait: 250 }
+	performance: { label: '高性能', wait: 10 }
 };
 
-function sigProfileStatus(st) {
-	const p = sigProfiles[st.capture_profile];
-	const wait = st.idle_wait_us;
-	const warming = st.prewarm_count != null || st.prewarm_active;
-	return (p ? ` · ${p.label}` : '') + (wait != null ? ` · 空闲等待 ${wait} µs` : '') +
-		(warming ? ` · ${st.running && st.prewarm_active ? '采集预热中' : '采集预热'} ${Number(st.prewarm_count || 0)} 次` : '');
+const sigStrategies = { raw: '原始完整', smart: '智能精简', priority: '关键事件优先' };
+
+function updateStrategyHint(strategy, st) {
+	var hint = document.getElementById('u60-sig-strategy-hint');
+	var flow = window.U60SignalFlow;
+	if (hint) hint.textContent = flow && flow.strategyHint ? flow.strategyHint(strategy, st, _) : '';
 }
+const sigCellFields = { plmn: 'PLMN', pci: 'PCI', arfcn: 'ARFCN', index: '小区上下文' };
 
 function sigModeLabel(mode) {
 	return ({
@@ -289,7 +265,7 @@ var workbenchCss = [
 	'.u60-ns-toolbar{display:flex;align-items:flex-end;justify-content:space-between;gap:10px;padding:10px 18px 14px;border-top:1px solid rgba(148,163,184,.14);flex-wrap:wrap;}',
 	'.u60-ns-ctrl-grp{display:flex;align-items:flex-end;gap:8px;flex-wrap:wrap;}',
 	'.u60-ns-field{display:flex;flex-direction:column;gap:3px;font-size:11px;opacity:.82;font-weight:600;}',
-	'.u60-ns-field select,.u60-ns-filterbar select{min-width:112px;height:33px;padding:3px 26px 3px 9px;font-size:12.5px;}',
+	'.u60-ns-field select,.u60-ns-filterbar select{min-width:112px;max-width:100%;height:33px;padding:3px 26px 3px 9px;font-size:12.5px;}',
 	'.u60-ns-toolbar .cbi-button,.u60-ns-filterbar .cbi-button{min-height:33px;margin:0;padding:4px 13px;font-size:12.5px;}',
 	'.u60-ns-filterbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}',
 	'.u60-ns-query{min-width:220px;flex:1;height:33px;padding:4px 11px;font-size:12.5px;}',
@@ -333,6 +309,7 @@ return view.extend({
 	// Signaling state
 	sigStatus: {},
 	sigItems: [],
+	sigCellQuality: null,
 	sigBusy: false,
 	detailBusy: false,
 	sigWarmed: false,
@@ -390,10 +367,12 @@ return view.extend({
 			self.lastModem = st.modem || {};
 			self.lastLock = (self.lastModem && self.lastModem.cell_lock) || null;
 			if (gen === self._pollGen) {
-				if (res[1] && res[1][0]) self.sigStatus = Object.assign({}, self.sigStatus, res[1][0]);
+				// Status is a snapshot. Merging it retains old quotas and cell counters after clear.
+				if (res[1] && res[1][0] && res[1][0].running != null) self.sigStatus = res[1][0];
 				if (res[1] && res[1][1]) {
 					self.sigListError = res[1][1].listError || '';
 					self.sigItems = Array.isArray(res[1][1].items) ? res[1][1].items : [];
+					self.sigCellQuality = res[1][1].cell_quality || null;
 				}
 			}
 			self.lastNbr = res[2] || {};
@@ -411,7 +390,7 @@ return view.extend({
 		if (!window.U60SignalFlow && !document.getElementById('u60-flow-script')) {
 			var script = document.createElement('script');
 			script.id = 'u60-flow-script';
-			script.src = '/u60/sig-flow.js?v=20261217-cell1';
+			script.src = '/u60/sig-flow.js?v=20261225-metrics';
 			script.onload = function() { if (document.getElementById('u60-flow')) self.updateSigPane(true); };
 			script.onerror = function() { script.remove(); };
 			document.head.appendChild(script);
@@ -419,6 +398,8 @@ return view.extend({
 		this.activePane = (typeof window !== 'undefined' && window.location && window.location.hash === '#nbr') ? 'nbr' : 'sig';
 		this.sigStatus = {};
 		this.sigItems = [];
+		this.sigCellQuality = null;
+		this.sigCellCapture = null;
 		this.sigListError = '';
 		this.sigBusy = false;
 		this.detailBusy = false;
@@ -505,70 +486,54 @@ return view.extend({
 	},
 
 	/* -------------------- Signaling Analysis Pane -------------------- */
-	syncSigPciOptions: function() {
-		var sel = document.getElementById('u60-sig-flt-pci');
-		if (!sel) return;
-		var cur = sel.value || 'all';
-		var seen = {};
-		var cells = [];
-		var hasNoPci = false;
-		(this.sigItems || []).forEach(function(r) {
-			var p = Number(r.pci || 0);
-			if (p > 0) {
-				var k = (r.rat || '') + ':' + p;
-				if (!seen[k]) {
-					seen[k] = true;
-					cells.push({ key: k, rat: r.rat || '', pci: p });
-				}
-			} else {
-				hasNoPci = true;
-			}
+	syncSigCellOptions: function() {
+		var flow = window.U60SignalFlow;
+		var choices = flow && flow.cellOptions ? flow.cellOptions(this.sigItems, _) : null;
+		var capture = this.sigStatus.capture_id;
+		var reset = this.sigStatus.reason === 'cleared' || (capture && capture !== this.sigCellCapture);
+		if (capture) this.sigCellCapture = capture;
+		Object.keys(sigCellFields).forEach(function(key) {
+			var sel = document.getElementById('u60-sig-flt-' + key);
+			if (!sel) return;
+			sel.disabled = !choices;
+			if (!choices) return;
+			if (reset) sel.value = 'all';
+			var cur = sel.value || 'all';
+			var opts = [ [ 'all', '全部 ' + sigCellFields[key] ] ].concat(choices[key]);
+			// Do not silently broaden a live filter when a cell leaves the list window.
+			if (!opts.some(function(o) { return String(o[0]) === cur; }))
+				opts.push([ cur, sel.options[sel.selectedIndex].text ]);
+			var sig = JSON.stringify(opts);
+			if (sel.getAttribute('data-sig') === sig) return;
+			sel.setAttribute('data-sig', sig);
+			dom.content(sel, opts.map(function(o) { return E('option', { 'value': o[0] }, [ o[1] ]); }));
+			sel.value = cur;
 		});
-		cells.sort(function(a, b) {
-			if (a.rat !== b.rat) return a.rat < b.rat ? -1 : 1;
-			return a.pci - b.pci;
-		});
-		var opts = [ [ 'all', '全部 PCI' ] ];
-		cells.forEach(function(c) {
-			opts.push([ c.key, c.rat + ' PCI ' + c.pci + '（含 ' + c.rat + ' NAS）' ]);
-		});
-		if (hasNoPci) opts.push([ 'NAS_ONLY', '仅核心网 NAS（无 PCI）' ]);
-		var sig = opts.map(function(o) { return o[0]; }).join('|');
-		if (sel.getAttribute('data-sig') === sig) return;
-		sel.setAttribute('data-sig', sig);
-		dom.content(sel, opts.map(function(o) {
-			return E('option', { 'value': o[0], 'selected': o[0] === cur ? 'selected' : null }, [ o[1] ]);
-		}));
-		if (opts.some(function(o) { return o[0] === cur; })) sel.value = cur;
-		else sel.value = 'all';
 	},
 
-	filteredSigItems: function() {
-		var rat = (document.getElementById('u60-sig-flt-rat') || {}).value || 'all';
-		var layer = (document.getElementById('u60-sig-flt-layer') || {}).value || 'all';
-		var dir = (document.getElementById('u60-sig-flt-dir') || {}).value || 'all';
-		var pciFlt = (document.getElementById('u60-sig-flt-pci') || {}).value || 'all';
+	sigFilters: function() {
+		var filters = {};
+		[ 'rat', 'layer', 'dir' ].concat(Object.keys(sigCellFields)).forEach(function(key) {
+			var sel = document.getElementById('u60-sig-flt-' + key);
+			if (sel && !sel.disabled && sel.value && sel.value !== 'all') filters[key] = sel.value;
+		});
 		var q = String((document.getElementById('u60-sig-flt-q') || {}).value || '').toLowerCase().trim();
+		if (q) filters.q = q;
+		return filters;
+	},
+
+	filteredSigItems: function(filters) {
+		var flow = window.U60SignalFlow;
+		var f = filters || this.sigFilters();
 		return (this.sigItems || []).filter(function(r) {
-			if (rat !== 'all' && r.rat !== rat) return false;
-			if (layer !== 'all' && r.layer !== layer && !(layer === 'NAS' && (['5GMM', '5GSM', 'EMM', 'ESM'].includes(r.layer) || r.nas_encrypted || r.nas_decrypted || String(r.name || '').indexOf(' / ') >= 0))) return false;
-			if (dir !== 'all' && r.direction !== dir) return false;
-			if (pciFlt === 'NAS_ONLY') {
-				if (Number(r.pci || 0) > 0) return false;
-			} else if (pciFlt !== 'all') {
-				var parts = pciFlt.split(':');
-				var fRat = parts[0], fPci = Number(parts[1] || 0);
-				if (r.rat !== fRat) return false;
-				var rPci = Number(r.pci || 0);
-				if (rPci > 0) {
-					if (rPci !== fPci) return false;
-				} else if (r.layer === 'RRC') {
-					return false;
-				}
-			}
-			if (q) {
-				var hay = [ '#' + r.seq, r.name, r.inferred_name, r.security_header_label, r.source, r.diag_seq, r.rat, r.layer, r.channel, r.direction, r.log_id, r.pci, r.arfcn, r.pdu_id, r.qxdm_ts ].join(' ').toLowerCase();
-				if (hay.indexOf(q) < 0) return false;
+			if (f.rat && r.rat !== f.rat) return false;
+			if (f.layer && r.layer !== f.layer && !(f.layer === 'NAS' && (['5GMM', '5GSM', 'EMM', 'ESM'].includes(r.layer) || r.nas_encrypted || r.nas_decrypted || String(r.name || '').indexOf(' / ') >= 0))) return false;
+			if (f.dir && r.direction !== f.dir) return false;
+			if (flow && flow.matchesCell && !flow.matchesCell(r, f)) return false;
+			if (f.q) {
+				var cell = flow && flow.cellOf ? flow.cellLabel(flow.cellOf(r)) : '';
+				var hay = [ '#' + r.seq, r.name, r.inferred_name, r.security_header_label, r.source, r.diag_seq, r.rat, r.layer, r.channel, r.direction, r.log_id, r.pci, r.arfcn, cell, r.pdu_id, r.qxdm_ts ].join(' ').toLowerCase();
+				if (hay.indexOf(f.q) < 0) return false;
 			}
 			return true;
 		}).reverse();
@@ -586,6 +551,7 @@ return view.extend({
 		var selDur = document.getElementById('u60-sig-dur');
 		var selLim = document.getElementById('u60-sig-lim');
 		var selMode = document.getElementById('u60-sig-mode');
+		var selStrategy = document.getElementById('u60-sig-strategy');
 		var selProfile = document.getElementById('u60-sig-profile');
 		var idle = document.getElementById('u60-sig-idle-us');
 		var btnClear = document.getElementById('u60-sig-clear');
@@ -595,21 +561,13 @@ return view.extend({
 		var activeMode = st.capture_mode || (selMode && selMode.value) || 'all';
 		if (dot) dot.className = 'u60-ns-dot' + (running ? ' live' : '');
 		if (title) title.textContent = running ? (st.capture_ready === false ? '正在初始化采集器…' : ('实时空口信令抓取运行中（' + sigModeLabel(activeMode) + '）')) : reasonText(st.reason);
-		if (stats) {
-			stats.textContent = '模式 ' + sigModeLabel(activeMode) + sigProfileStatus(st) + '  ·  输出 ' + Number(st.count || 0) + ' 条记录  ·  原始数据 ' + fmtBytes(st.raw_bytes) +
-				'  ·  错误 ' + Number(st.errors || 0) +
-				(st.dci_enabled ? ('  ·  4G DCI ' + Number(st.dci_records || 0) + ' 条') : '') +
-				(st.diag_enabled ? ('  ·  DIAG 观测 ' + Number(st.diag_observed || 0) + '（已匹配 ' + Number(st.zlog_matched || 0) + ' / 仅日志头 ' + Number(st.zlog_missed || 0) + '）') : '') +
-				(st.global_gap_samples ? ('  ·  全局槽间隔 P99 ' + st.global_gap_p99_us + ' µs') : (st.poll_p99_us ? ('  ·  轮询 P99 ' + Number(st.poll_p99_us) + ' µs') : '')) +
-				(st.ring_dropped ? ('  ·  环队列丢弃 ' + Number(st.ring_dropped)) : '') +
-				(st.diag_queue_dropped ? ('  ·  DIAG 队列丢弃 ' + Number(st.diag_queue_dropped)) : '') +
-				(st.diag_shutdown_timeout ? '  ·  DIAG 退出超时' : '') +
-				(running && Number(st.duration_sec || 0) > 0 ? ('  ·  剩余 ' + Number(st.remaining_sec || 0) + ' 秒') : '');
-		}
-		var metrics = document.getElementById('u60-sig-metrics');
-		if (metrics) {
-			metrics.hidden = !st.by_log_id;
-			metrics.querySelector('pre').textContent = sigMetricText(st);
+		if (window.U60SignalFlow && window.U60SignalFlow.renderMetrics) {
+			window.U60SignalFlow.renderMetrics(stats, st, {
+				mode: sigModeLabel(activeMode), profile: (sigProfiles[st.capture_profile] || {}).label,
+				strategy: sigStrategies[st.strategy], bytes: fmtBytes(st.raw_bytes || 0)
+			});
+		} else if (stats) {
+			stats.textContent = '输出 ' + Number(st.count || 0) + ' 条记录 · 原始数据 ' + fmtBytes(st.raw_bytes || 0) + ' · 错误 ' + Number(st.errors || 0);
 		}
 		if (btnToggle) {
 			btnToggle.disabled = this.sigBusy;
@@ -621,6 +579,11 @@ return view.extend({
 		if (selMode) {
 			if (running && st.capture_mode) selMode.value = st.capture_mode;
 			selMode.disabled = running || this.sigBusy;
+		}
+		if (selStrategy) {
+			if (running && sigStrategies[st.strategy]) selStrategy.value = st.strategy;
+			selStrategy.disabled = running || this.sigBusy;
+			updateStrategyHint(running ? st.strategy : selStrategy.value, st);
 		}
 		if (selProfile && idle) {
 			if (running && sigProfiles[st.capture_profile]) {
@@ -672,18 +635,23 @@ return view.extend({
 			}
 		}
 
-		this.syncSigPciOptions();
-		if (window.U60SignalFlow) window.U60SignalFlow.mount(document.getElementById('u60-flow'),
-			document.getElementById('u60-raw-view'), this.sigItems, st, this.showSigDetail.bind(this));
 		var tbl = document.getElementById('u60-sig-table');
 		if (!tbl) return;
-		var items = this.filteredSigItems();
+		this.syncSigCellOptions();
+		var filters = this.sigFilters();
+		var items = this.filteredSigItems(filters);
+		var flow = window.U60SignalFlow;
+		if (flow && flow.renderCapture)
+			flow.renderCapture(document.getElementById('u60-sig-capture'), st, this.sigItems, this.sigCellQuality, _);
+		// Raw records are newest-first, while the flow model consumes capture order.
+		if (flow) flow.mount(document.getElementById('u60-flow'), document.getElementById('u60-raw-view'),
+			items.slice().reverse(), st, this.showSigDetail.bind(this), Object.keys(filters).length ? JSON.stringify(filters) : '');
 		var shownEl = document.getElementById('u60-sig-shown');
 		if (shownEl) {
 			shownEl.textContent = '显示 ' + items.length + ' / 最近 ' + (this.sigItems || []).length + ' 条（总计 ' + Number(st.count || 0) + ' 条）';
 		}
 		var sig = items.map(function(r) {
-			return [ r.capture_id, r.seq, r.name, r.inferred_name, r.nas_decrypted, r.security_header_type, r.diag_seq, r.dropped_in_zlog, r.incomplete_segments, r.source, r.cause_code, r.direction, r.channel, r.length, r.pci, r.arfcn, r.decoded, r.parent_seq ].join(':');
+			return [ r.capture_id, r.seq, r.name, r.inferred_name, r.nas_decrypted, r.security_header_type, r.diag_seq, r.dropped_in_zlog, r.incomplete_segments, r.source, r.cause_code, r.direction, r.channel, r.length, r.pci, r.arfcn, r.decoded, r.parent_seq, JSON.stringify(r.radio_context) ].join(':');
 		}).join('|');
 		if (!forceRows && sig === this.lastSigTableSig) return;
 		this.lastSigTableSig = sig;
@@ -1011,7 +979,8 @@ return view.extend({
 			}
 			idle.value = value;
 			args.push(document.getElementById('u60-sig-profile').value || 'eco');
-			if (value !== '') args.push(String(Number(value)));
+			args.push(value === '' ? '' : String(Number(value)));
+			args.push(document.getElementById('u60-sig-strategy').value || 'smart');
 		}
 		this.sigBusy = true;
 		this.updateSigPane(false);
@@ -1021,7 +990,7 @@ return view.extend({
 			if (!res || !res.ok)
 				ui.addNotification(null, E('p', '信令抓取操作失败：' + ((res && res.error) || '未知错误')), 'warning');
 			else
-				self.sigStatus = Object.assign({}, self.sigStatus, res);
+				self.sigStatus = res;
 			return self.pollActive(true);
 		}).finally(function() {
 			self.sigBusy = false;
@@ -1044,9 +1013,11 @@ return view.extend({
 						self._pollPromise = null;
 						ctlSig([ 'clear' ]).then(function(res) {
 							self.sigItems = [];
+							self.sigCellQuality = null;
+							self.sigCellCapture = null;
 							self.lastSigTableSig = null;
 							if (res && res.ok)
-								self.sigStatus = Object.assign({}, self.sigStatus, res);
+								self.sigStatus = res;
 							return self.pollActive(true);
 						}).then(function() {
 							self.updateAll(true);
@@ -1424,14 +1395,10 @@ return view.extend({
 							E('span', { 'id': 'u60-sig-dot', 'class': 'u60-ns-dot' }),
 							E('span', { 'id': 'u60-sig-title' }, [ '正在读取抓取状态…' ])
 						]),
-						E('div', { 'id': 'u60-sig-stats', 'class': 'u60-ns-statline' }),
-						E('details', { 'id': 'u60-sig-metrics', 'hidden': '' }, [
-							E('summary', {}, [ '采样间隔与分日志统计' ]),
-							E('pre', { 'style': 'overflow:auto;font-size:12px;' })
-						])
 					]),
 					E('div', { 'id': 'u60-sig-dec', 'class': 'u60-ns-decbadge loading' }, [ '正在检测 pycrate 解码引擎…' ])
 				]),
+				E('div', { 'id': 'u60-sig-stats', 'style': 'margin:0 16px 8px;min-width:0;' }),
 				E('div', { 'id': 'u60-sig-prog', 'class': 'u60-ns-prog' }, [ E('span') ]),
 				E('div', { 'class': 'u60-ns-toolbar' }, [
 					E('div', { 'class': 'u60-ns-ctrl-grp' }, [
@@ -1447,16 +1414,19 @@ return view.extend({
 							var el = document.getElementById('u60-sig-mode-hint');
 							if (el) el.textContent = sigModeHint(this.value || 'all');
 						}),
+						makeFieldSelect('u60-sig-strategy', '保存策略', Object.keys(sigStrategies).map(function(key) {
+							return [ key, sigStrategies[key], key === 'smart' ];
+						}), function() { updateStrategyHint(this.value, self.sigStatus); }),
 						makeFieldSelect('u60-sig-profile', '轮询策略', Object.keys(sigProfiles).map(function(key) {
 							var p = sigProfiles[key];
-							return [ key, p.label + ' · ' + p.wait + ' µs', key === 'eco' ];
+							return [ key, p.label + ' · ' + p.wait + ' µs', key === 'performance' ];
 						}), function() {
 							document.getElementById('u60-sig-idle-us').placeholder = '默认 ' + sigProfiles[this.value].wait;
 						}),
 						E('label', { 'class': 'u60-ns-field' }, [
 							E('span', {}, [ '空闲等待（µs）' ]),
 							E('input', { 'id': 'u60-sig-idle-us', 'class': 'cbi-input-text', 'type': 'text', 'inputmode': 'numeric',
-								'placeholder': '默认 1500', 'style': 'width:112px;min-width:0;height:33px;padding:3px 9px;font-size:12.5px;' })
+								'placeholder': '默认 10', 'style': 'width:96px;min-width:0;height:33px;padding:3px 9px;font-size:12.5px;' })
 						]),
 						makeFieldSelect('u60-sig-dur', '抓取时长', [
 							[ '10', '10 秒' ], [ '30', '30 秒' ], [ '60', '60 秒', true ],
@@ -1473,30 +1443,38 @@ return view.extend({
 						E('button', { 'id': 'u60-sig-clear', 'class': 'cbi-button cbi-button-reset', 'click': function() { self.handleSigClear(); } }, [ '清空记录' ])
 					])
 				]),
-				E('div', { 'style': 'font-size:11.5px;opacity:.78;padding:0 18px 10px;line-height:1.45;' }, [
-					E('div', { 'id': 'u60-sig-mode-hint' }, [ sigModeHint('all') ]),
-					'空闲等待留空跟随策略，填写 0–5000 的整数可覆盖默认值。0 为持续轮询，功耗和发热较高。'
+				E('details', { 'style': 'font-size:11.5px;opacity:.8;padding:0 18px 8px;line-height:1.45;' }, [
+					E('summary', { 'style': 'cursor:pointer;font-weight:600;user-select:none;' }, [ '参数说明' ]),
+					E('div', { 'style': 'margin-top:4px;display:grid;gap:2px;' }, [
+						E('div', { 'id': 'u60-sig-mode-hint' }, [ sigModeHint('all') ]),
+						E('div', { 'id': 'u60-sig-strategy-hint' }),
+						E('div', {}, [ '空闲等待留空跟随轮询策略（高性能默认 10 µs），填写 0–5000 的整数可覆盖默认值；0 为持续轮询，功耗和发热较高。' ])
+					])
 				])
 			]),
-			E('div', { 'id': 'u60-flow' }),
-			E('div', { 'id': 'u60-raw-view' }, [
+			E('div', { 'id': 'u60-sig-capture' }),
 			E('div', { 'class': 'u60-ns-filterbar' }, [
 				makeFilterSelect('u60-sig-flt-rat', '制式', [ [ 'all', '全部制式' ], [ 'NR', '5G NR' ], [ 'LTE', '4G LTE' ] ], function() { self.updateSigPane(true); }),
 				makeFilterSelect('u60-sig-flt-layer', '协议层', [ [ 'all', '全部协议层' ], [ 'RRC', 'RRC 空口' ], [ 'NAS', 'NAS 核心网' ] ], function() { self.updateSigPane(true); }),
 				makeFilterSelect('u60-sig-flt-dir', '方向', [ [ 'all', '全部方向' ], [ 'downlink', '↓ 下行 (DL)' ], [ 'uplink', '↑ 上行 (UL)' ] ], function() { self.updateSigPane(true); }),
-				makeFilterSelect('u60-sig-flt-pci', '小区 PCI', [ [ 'all', '全部 PCI' ] ], function() { self.updateSigPane(true); }),
+				...Object.keys(sigCellFields).map(function(key) {
+					var label = sigCellFields[key];
+					return makeFilterSelect('u60-sig-flt-' + key, label, [ [ 'all', '全部 ' + label ] ], function() { self.updateSigPane(true); });
+				}),
 				E('input', {
 					'id': 'u60-sig-flt-q',
 					'class': 'cbi-input-text u60-ns-query',
 					'type': 'search',
-					'placeholder': '搜索消息名称、信道、PCI、ARFCN、QXDM 时间戳…',
+					'placeholder': '搜索消息、信道、PLMN、PCI、ARFCN、QXDM 时间戳…',
 					'input': function() { self.updateSigPane(true); }
 				}),
 				E('span', { 'id': 'u60-sig-shown', 'class': 'u60-ns-shown' })
 			]),
-			E('div', { 'class': 'u60-ns-tblwrap' }, [
-				E('table', { 'id': 'u60-sig-table', 'class': 'table u60-ns-tbl' })
-			]),
+			E('div', { 'id': 'u60-flow' }),
+			E('div', { 'id': 'u60-raw-view' }, [
+				E('div', { 'class': 'u60-ns-tblwrap' }, [
+					E('table', { 'id': 'u60-sig-table', 'class': 'table u60-ns-tbl' })
+				])
 			]),
 			E('div', { 'style': 'font-size:11.5px;opacity:.72;line-height:1.6;' }, [
 				'说明：LTE 优先使用 DCI，NR 读取共享最新槽和专槽。仅日志头表示 DIAG 观测未关联到 zlog 正文，可能由共享槽覆写或关联失败造成，不代表空口丢包。'

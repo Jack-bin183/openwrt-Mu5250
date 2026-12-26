@@ -677,10 +677,10 @@ static void test_p0_metrics(void) {
 
 static void test_profile_and_prewarm(void) {
     SigCapture cap = {0};
-    assert(sig_configure_poll(&cap, NULL, NULL) && cap.idle_us == 1500);
+    assert(sig_configure_poll(&cap, NULL, NULL) && cap.idle_us == 10);
     assert(sig_configure_poll(&cap, "eco", "") && cap.idle_us == 1500);
     assert(sig_configure_poll(&cap, "balanced", NULL) && cap.idle_us == 750);
-    assert(sig_configure_poll(&cap, "performance", NULL) && cap.idle_us == 250);
+    assert(sig_configure_poll(&cap, "performance", NULL) && cap.idle_us == 10);
     assert(sig_configure_poll(&cap, "performance", "0") && !cap.idle_us);
     assert(sig_configure_poll(&cap, "eco", "5000") && cap.idle_us == 5000);
     assert(!sig_configure_poll(&cap, "other", NULL));

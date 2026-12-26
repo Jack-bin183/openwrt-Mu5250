@@ -18,12 +18,15 @@
   let sigDur = '60';
   let sigLim = '2000';
   let sigMode = 'all';
-  let sigProfile = 'eco';
+  let sigStrategy = 'smart';
+  let sigCellQuality = null;
+  let sigProfile = 'performance';
   let sigIdleUs = '';
   let sigFltRat = 'all';
   let sigFltLayer = 'all';
   let sigFltDir = 'all';
-  let sigFltPci = 'all';
+  const sigCellFilters = {plmn:'all',pci:'all',arfcn:'all',index:'all'};
+  const sigCellLabels = {plmn:'全部 PLMN',pci:'全部 PCI',arfcn:'全部 ARFCN',index:'全部小区上下文'};
   let sigQuery = '';
   let sigBusy = false;
   let sigDetailBusy = false;
@@ -1373,6 +1376,7 @@
     return ({
       duration: '已达设定时长',
       record_limit: '已达记录上限',
+      byte_limit: '已达文件容量上限',
       stopped: '已手动停止',
       process_exit: '抓取已结束',
       cleared: '记录已清空',
@@ -1381,44 +1385,22 @@
     })[reason] || reason || '就绪 · 点击开始抓取';
   }
 
-  function sigMetricText(st) {
-    if (!st.by_log_id) return '';
-    const lines = ['耗时 µs：P50 / P99 / 最大值（样本数）'];
-    const names = { global_gap: '全局槽间隔', burst_gap: '连续轮询间隔', idle_gap: '经过等待的间隔',
-      global_query: '全局查询', dedicated_query: '专槽查询', poll: '整轮查询' };
-    for (const k of Object.keys(names)) {
-      if (!st[k + '_samples']) continue;
-      lines.push(names[k] + '：' + st[k + '_p50_us'] + ' / ' + st[k + '_p99_us'] + ' / ' +
-        st[k + '_max_us'] + '（' + st[k + '_samples'] + '）');
-    }
-    lines.push('耗时分位取最近 1024 个样本；最大值和计数为全程。');
-    if (st.diag_enabled) lines.push('单次 DIAG 回调观测峰值：' + st.diag_batch_max);
-    if (st.diag_enabled && st.diag_ambiguous != null) lines.push('已匹配中存在多候选或仅前缀匹配：' + st.diag_ambiguous);
-    if (st.diag_delay_p50_ms != null) lines.push('匹配时差 DIAG − ZLOG（ms）P50 / P99：' +
-      st.diag_delay_p50_ms + ' / ' + st.diag_delay_p99_ms);
-    lines.push('', '日志 ID：ZLOG / DCI / AUX 明文 · 匹配 / 未匹配');
-    for (const id of Object.keys(st.by_log_id)) {
-      const x = st.by_log_id[id];
-      lines.push(id + '：' + x.zlog_records + ' / ' + x.dci_records + ' / ' + x.aux_records +
-        ' · ' + (x.diag_observed ? x.zlog_matched + ' / ' + x.zlog_missed : '—'));
-    }
-    lines.push('未匹配不等于空口丢包。');
-    return lines.join('\n');
+  const sigStrategies = {
+    smart: ['智能精简', 'Paging 和 SIB 各限 20%，为专用信令预留 40%。'],
+    priority: ['关键事件优先', 'Paging 和 SIB 各限 5%，为专用信令预留 80%。'],
+    raw: ['原始完整', '不限制各类占比，仍受总记录数和文件容量限制。']
+  };
+
+  function sigStrategyHint() {
+    if (sigStatus?.running && !sigStatus.strategy) return '采集器未报告保存策略。';
+    return window.U60SignalFlow?.strategyHint?.(sigStrategy, sigStatus || {}) || sigStrategies[sigStrategy][1];
   }
 
   const sigProfiles = {
     eco: { label: '省电', wait: 1500 },
     balanced: { label: '均衡', wait: 750 },
-    performance: { label: '高性能', wait: 250 }
+    performance: { label: '高性能', wait: 10 }
   };
-
-  function sigProfileStatus(st) {
-    const p = sigProfiles[st.capture_profile];
-    const wait = st.idle_wait_us;
-    const warming = st.prewarm_count != null || st.prewarm_active;
-    return (p ? ` · ${p.label}` : '') + (wait != null ? ` · 空闲等待 ${wait} µs` : '') +
-      (warming ? ` · ${st.running && st.prewarm_active ? '采集预热中' : '采集预热'} ${Number(st.prewarm_count || 0)} 次` : '');
-  }
 
   function sigModeLabel(mode) {
     return ({
@@ -1484,34 +1466,23 @@
     return `<li><details ${depth < 2 ? 'open' : ''}><summary>${esc(title)}</summary><ul class="sig-tree-sub">${inner}</ul></details></li>`;
   }
 
-  function syncSigPciSelect() {
-    const sel = document.getElementById('sig-flt-pci');
-    if (!sel) return;
-    const seen = Object.create(null);
-    const cells = [];
-    let hasNoPci = false;
-    (sigItems || []).forEach(r => {
-      const p = Number(r.pci || 0);
-      if (p > 0) {
-        const k = `${r.rat || ''}:${p}`;
-        if (!seen[k]) {
-          seen[k] = true;
-          cells.push({ key: k, rat: r.rat || '', pci: p });
-        }
-      } else {
-        hasNoPci = true;
+  function syncSigCellSelects() {
+    const choices = window.U60SignalFlow?.cellOptions?.(sigItems);
+    for (const [k,label] of Object.entries(sigCellLabels)) {
+      const sel = document.getElementById('sig-flt-'+k);
+      if (!sel) continue;
+      sel.disabled = !choices;
+      if (!choices) continue;
+      const value = sigCellFilters[k];
+      const opts = [['all',label],...choices[k]];
+      if (!opts.some(([v]) => v === value)) opts.push([value,`${k === 'index' ? 'C' : k.toUpperCase()+' '}${value}（当前无记录）`]);
+      const signature = JSON.stringify(opts);
+      if (sel.dataset.sig !== signature) {
+        sel.dataset.sig = signature;
+        sel.innerHTML = opts.map(([v,t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('');
       }
-    });
-    cells.sort((a, b) => (a.rat !== b.rat ? (a.rat < b.rat ? -1 : 1) : (a.pci - b.pci)));
-    const opts = [['all', '全部 PCI']];
-    cells.forEach(c => opts.push([c.key, `${c.rat} PCI ${c.pci}（含 ${c.rat} NAS）`]));
-    if (hasNoPci) opts.push(['NAS_ONLY', '仅核心网 NAS（无 PCI）']);
-    const sig = opts.map(o => o[0]).join('|');
-    if (sel.dataset.sig === sig) return;
-    sel.dataset.sig = sig;
-    sel.innerHTML = opts.map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('');
-    if (!opts.some(o => o[0] === sigFltPci)) sigFltPci = 'all';
-    sel.value = sigFltPci;
+      sel.value = value;
+    }
   }
 
   function getFilteredSigItems() {
@@ -1520,19 +1491,7 @@
       if (sigFltRat !== 'all' && r.rat !== sigFltRat) return false;
       if (sigFltLayer !== 'all' && r.layer !== sigFltLayer && !(sigFltLayer === 'NAS' && (['5GMM', '5GSM', 'EMM', 'ESM'].includes(r.layer) || r.nas_encrypted || r.nas_decrypted || String(r.name || '').includes(' / ')))) return false;
       if (sigFltDir !== 'all' && r.direction !== sigFltDir) return false;
-      if (sigFltPci === 'NAS_ONLY') {
-        if (Number(r.pci || 0) > 0) return false;
-      } else if (sigFltPci !== 'all') {
-        const parts = sigFltPci.split(':');
-        const fRat = parts[0], fPci = Number(parts[1] || 0);
-        if (r.rat !== fRat) return false;
-        const rPci = Number(r.pci || 0);
-        if (rPci > 0) {
-          if (rPci !== fPci) return false;
-        } else if (r.layer === 'RRC') {
-          return false;
-        }
-      }
+      if (window.U60SignalFlow?.matchesCell?.(r,sigCellFilters) === false) return false;
       if (q) {
         const hay = ['#' + r.seq, r.name, r.inferred_name, r.security_header_label, r.source, r.diag_seq, r.rat, r.layer, r.channel, r.direction, r.log_id, r.pci, r.arfcn, r.pdu_id, r.qxdm_ts].join(' ').toLowerCase();
         if (!hay.includes(q)) return false;
@@ -1541,8 +1500,7 @@
     }).slice().reverse();
   }
 
-  function renderSigListHtml() {
-    const list = getFilteredSigItems();
+  function renderSigListHtml(list = getFilteredSigItems()) {
     if (!list.length) {
       const hasAny = (sigItems || []).length > 0;
       const running = !!(sigStatus && sigStatus.running);
@@ -1752,25 +1710,13 @@
     const titleEl = document.getElementById('sig-live-title');
     if (titleEl) {
       titleEl.textContent = running
-        ? ((st.capture_ready === false ? '正在初始化采集器' : `信令抓取运行中（${sigModeLabel(activeMode)}）`) + (Number(st.duration_sec || 0) > 0 ? ` · 剩余 ${Number(st.remaining_sec || 0)}s` : ' · 持续监听'))
+        ? (st.capture_ready === false ? '正在初始化采集器' : `信令抓取运行中（${sigModeLabel(activeMode)}）`)
         : sigReasonLabel(st.reason);
     }
-    const statEl = document.getElementById('sig-live-stats');
-    if (statEl) {
-      const dci = st.dci_enabled ? ` · 4G DCI ${Number(st.dci_records || 0)} 条` : '';
-      const diag = st.diag_enabled
-        ? ` · DIAG 观测 ${Number(st.diag_observed || 0)}（匹配 ${Number(st.zlog_matched || 0)} / 仅日志头 ${Number(st.zlog_missed || 0)}）` : '';
-      const p99 = st.global_gap_samples ? ` · 全局槽间隔 P99 ${st.global_gap_p99_us} µs` : (st.poll_p99_us ? ` · 轮询 P99 ${Number(st.poll_p99_us)} µs` : '');
-      const rdrop = st.ring_dropped ? ` · 环丢弃 ${Number(st.ring_dropped)}` : '';
-      const dropped = st.diag_queue_dropped ? ` · DIAG 队列丢弃 ${Number(st.diag_queue_dropped)}` : '';
-      const shutdown = st.diag_shutdown_timeout ? ' · DIAG 退出超时' : '';
-      statEl.textContent = `模式 ${sigModeLabel(activeMode)}${sigProfileStatus(st)} · 输出 ${Number(st.count || 0)} 条记录 · 原始 ${fmtBytes(st.raw_bytes || 0)} · 错误 ${Number(st.errors || 0)}${dci}${diag}${p99}${rdrop}${dropped}${shutdown}`;
-    }
-    const metrics = document.getElementById('sig-metrics');
-    if (metrics) {
-      metrics.hidden = !st.by_log_id;
-      metrics.querySelector('pre').textContent = sigMetricText(st);
-    }
+    window.U60SignalFlow?.renderMetrics?.(document.getElementById('sig-live-stats'), st, {
+      mode: sigModeLabel(activeMode), profile: sigProfiles[st.capture_profile]?.label,
+      strategy: sigStrategies[st.strategy]?.[0], bytes: fmtBytes(st.raw_bytes || 0)
+    });
     const decEl = document.getElementById('sig-dec-pill');
     if (decEl) {
       if (st.decoder_available === false) {
@@ -1790,18 +1736,7 @@
         decEl.textContent = '解码引擎待命';
       }
     }
-    const progTrack = document.getElementById('sig-prog-track');
-    const progBar = document.getElementById('sig-prog-bar');
-    if (progTrack && progBar) {
-      const secs = Number(st.duration_sec || 0);
-      progTrack.className = 'sig-prog-track' + (running && secs === 0 ? ' continuous' : '');
-      if (!(running && secs === 0)) {
-        const p = (running && secs > 0) ? Math.max(0, Math.min(100, ((secs - Number(st.remaining_sec || 0)) * 100) / secs)) : 0;
-        progBar.style.width = p + '%';
-      } else {
-        progBar.style.width = '';
-      }
-    }
+    window.U60SignalFlow?.renderCapture?.(document.getElementById('sig-capture'),st,sigItems,sigCellQuality);
     const toggleBtn = document.getElementById('sig-toggle-btn');
     if (toggleBtn) {
       toggleBtn.disabled = sigBusy;
@@ -1818,6 +1753,13 @@
       modeSel.disabled = running || sigBusy;
     }
     const profileSel = document.getElementById('sig-profile-sel');
+    const strategySel = document.getElementById('sig-strategy-sel');
+    if (strategySel) {
+      if (running && Array.isArray(sigStrategies[st.strategy])) sigStrategy = st.strategy;
+      strategySel.value = sigStrategy;
+      strategySel.disabled = running || sigBusy;
+      document.getElementById('sig-strategy-hint').textContent = sigStrategyHint();
+    }
     const idleInput = document.getElementById('sig-idle-us');
     if (profileSel && idleInput) {
       if (running && sigProfiles[st.capture_profile]) {
@@ -1838,22 +1780,25 @@
     if (expBtn) expBtn.disabled = !Number(st.count || 0);
     const expPcapBtn = document.getElementById('sig-export-pcap-btn');
     if (expPcapBtn) expPcapBtn.disabled = !Number(st.count || 0);
-    syncSigPciSelect();
-    if (window.U60SignalFlow) window.U60SignalFlow.mount(document.getElementById('sig-flow'),
-      document.getElementById('sig-raw-view'), sigItems, st, openSigDetailSheet);
-
+    syncSigCellSelects();
     const shownEl = document.getElementById('sig-shown-cnt');
     const filtered = getFilteredSigItems();
+    const cellFiltered = Object.values(sigCellFilters).some(v => v !== 'all');
+    const reset = document.getElementById('sig-cell-reset');
+    if (reset) reset.disabled = !cellFiltered;
+    if (window.U60SignalFlow) window.U60SignalFlow.mount(document.getElementById('sig-flow'),
+      document.getElementById('sig-raw-view'), cellFiltered ? sigItems.filter(r=>window.U60SignalFlow.matchesCell(r,sigCellFilters)) : sigItems,
+      st, openSigDetailSheet, cellFiltered ? JSON.stringify(sigCellFilters) : '');
     if (shownEl) {
       shownEl.textContent = `显示 ${filtered.length} / 最近 ${(sigItems || []).length} 条（共 ${Number(st.count || 0)} 条）`;
     }
 
     const listEl = document.getElementById('sig-list');
     if (listEl && Date.now() >= sigHoldUntil) {
-      const h = filtered.map(r => `${r.capture_id}:${r.seq}:${r.name}:${r.inferred_name || ''}:${r.security_header_type ?? ''}:${r.nas_decrypted ? 1 : 0}:${r.diag_seq ?? ''}:${r.direction}:${r.length}:${r.decoded}:${r.parent_seq}`).join('|') + `|run:${running}|cnt:${(sigItems || []).length}`;
+      const h = filtered.map(r => `${r.capture_id}:${r.seq}:${r.name}:${r.inferred_name || ''}:${r.security_header_type ?? ''}:${r.nas_decrypted ? 1 : 0}:${r.diag_seq ?? ''}:${r.direction}:${r.length}:${r.decoded}:${r.parent_seq}:${JSON.stringify(r.radio_context)}`).join('|') + `|run:${running}|cnt:${(sigItems || []).length}`;
       if (h !== lastSigHash) {
         lastSigHash = h;
-        listEl.innerHTML = renderSigListHtml();
+        listEl.innerHTML = renderSigListHtml(filtered);
         bindSigItemClicks();
       }
     }
@@ -1883,8 +1828,19 @@
         api('sig_list', null)
       ]);
       if (myEpoch !== sigEpoch) return;
-      if (st && st.ok) sigStatus = st;
-      if (lst && Array.isArray(lst.items)) sigItems = lst.items;
+      if (st && st.ok) {
+        if (st.capture_id && st.capture_id !== sigStatus?.capture_id) {
+          sigCellFilters.index = 'all'; // C numbers are local to one capture.
+          sigCellQuality = null;
+          sigItems = [];
+        }
+        sigStatus = st;
+      }
+      if (lst && Array.isArray(lst.items)) {
+        const cid = sigStatus?.capture_id;
+        sigItems = lst.items.filter(r => !cid || !r.capture_id || r.capture_id === cid);
+        sigCellQuality = lst.cell_quality || null;
+      }
       if (force) lastSigHash = '';
       if (curTab === 'cell' && cellSub === 'sig') patchSigLiveDom();
     } catch (e) {
@@ -2043,14 +1999,16 @@
                 <span class="sig-dot ${running ? 'live' : ''}" id="sig-live-dot"></span>
                 <h3 class="sec-title" style="margin:0;" id="sig-live-title">${esc(running ? '信令抓取运行中' : sigReasonLabel(sst.reason))}</h3>
               </div>
-              <div class="muted sig-mono" id="sig-live-stats" style="margin-top:4px;">输出 ${Number(sst.count || 0)} 条记录 · 原始 ${fmtBytes(sst.raw_bytes || 0)} · 错误 ${Number(sst.errors || 0)}</div>
-              <details id="sig-metrics" hidden><summary>采样间隔与分日志统计</summary><pre style="overflow:auto;font-size:12px;"></pre></details>
             </div>
             <span class="sig-dec-pill ${sst.decoder_warm ? 'ready' : ''}" id="sig-dec-pill">${sst.decoder_warm ? `pycrate 就绪 · 缓存 ${Number(sst.decoder_cache_entries || 0)}` : '解码预热中…'}</span>
           </div>
-          <div class="sig-prog-track ${running && Number(sst.duration_sec || 0) === 0 ? 'continuous' : ''}" id="sig-prog-track">
-            <div class="sig-prog-bar" id="sig-prog-bar"></div>
-          </div>
+          <div id="sig-live-stats" style="margin-top:10px;">输出 ${Number(sst.count || 0)} 条记录 · 原始 ${fmtBytes(sst.raw_bytes || 0)} · 错误 ${Number(sst.errors || 0)}</div>
+          <div id="sig-capture"></div>
+          <label class="sig-strategy">保存策略
+            <select id="sig-strategy-sel" class="ios-select" aria-describedby="sig-strategy-hint" ${running || sigBusy ? 'disabled' : ''}>
+              ${Object.entries(sigStrategies).map(([key,[name]]) => `<option value="${key}" ${sigStrategy === key ? 'selected' : ''}>${name}</option>`).join('')}
+            </select>
+          </label>
           <div style="margin-bottom:8px;">
             <select id="sig-mode-sel" class="ios-select" style="width:100%;padding:8px 10px;font-size:14px;" ${running ? 'disabled' : ''}>
               <option value="all" ${sigMode === 'all' ? 'selected' : ''}>模式：全量 RRC + NAS</option>
@@ -2061,9 +2019,8 @@
               <option value="nr_rrc" ${sigMode === 'nr_rrc' ? 'selected' : ''}>模式：5G NR · 仅 RRC</option>
               <option value="lte" ${sigMode === 'lte' ? 'selected' : ''}>模式：仅 4G LTE</option>
             </select>
-            <div id="sig-mode-hint" class="muted" style="font-size:11.5px;margin-top:4px;line-height:1.45;">${esc(sigModeHint(sigMode))}</div>
           </div>
-          <div class="grid-2" style="margin-bottom:4px;">
+          <div class="grid-2" style="margin-bottom:6px;">
             <label style="min-width:0;">轮询策略
               <select id="sig-profile-sel" class="ios-select" style="width:100%;padding:8px;font-size:14px;" ${running || sigBusy ? 'disabled' : ''}>
                 ${Object.entries(sigProfiles).map(([key, p]) => `<option value="${key}" ${sigProfile === key ? 'selected' : ''}>${p.label} · ${p.wait} µs</option>`).join('')}
@@ -2073,7 +2030,14 @@
               <input id="sig-idle-us" class="ios-input" type="text" inputmode="numeric" style="width:100%;box-sizing:border-box;padding:8px;font-size:14px;" placeholder="默认 ${sigProfiles[sigProfile].wait}" value="${esc(sigIdleUs)}" ${running || sigBusy ? 'disabled' : ''}>
             </label>
           </div>
-          <div class="muted" style="font-size:11.5px;margin-bottom:9px;">留空跟随策略，填写 0–5000 的整数可覆盖默认值。0 为持续轮询，功耗和发热较高。</div>
+          <details class="muted" style="font-size:11.5px;margin-bottom:8px;line-height:1.45;">
+            <summary style="cursor:pointer;font-weight:600;user-select:none;">参数说明</summary>
+            <div style="margin-top:4px;display:grid;gap:3px;">
+              <div id="sig-strategy-hint">${sigStrategyHint()}</div>
+              <div id="sig-mode-hint">${esc(sigModeHint(sigMode))}</div>
+              <div>空闲等待留空跟随轮询策略（高性能默认 10 µs），填写 0–5000 的整数可覆盖默认值；0 为持续轮询，功耗和发热较高。</div>
+            </div>
+          </details>
           <div class="grid-2" style="margin-bottom:9px;">
             <select id="sig-dur-sel" class="ios-select" style="padding:8px 10px;font-size:14px;" ${running ? 'disabled' : ''}>
               <option value="10" ${sigDur === '10' ? 'selected' : ''}>时长：10 秒</option>
@@ -2097,6 +2061,14 @@
         </section>
 
         <section class="card">
+          <div class="row-between">
+            <strong>小区筛选 · 时序图与原始记录</strong>
+            <button id="sig-cell-reset" class="btn-soft" type="button">重置</button>
+          </div>
+          <div class="sig-cell-filters">
+            ${Object.entries(sigCellLabels).map(([k,label]) => `<select id="sig-flt-${k}" class="ios-select" aria-label="${label.slice(2).trim()}"><option value="all">${label}</option></select>`).join('')}
+          </div>
+          <div class="muted">多项条件须同时满足。独立 NAS 不按制式推定小区。</div>
           <div id="sig-flow"></div>
           <div id="sig-raw-view">
           <div class="grid-2" style="margin-bottom:8px;gap:8px;">
@@ -2114,9 +2086,6 @@
               <option value="all" ${sigFltDir === 'all' ? 'selected' : ''}>全部方向</option>
               <option value="downlink" ${sigFltDir === 'downlink' ? 'selected' : ''}>↓ 下行</option>
               <option value="uplink" ${sigFltDir === 'uplink' ? 'selected' : ''}>↑ 上行</option>
-            </select>
-            <select id="sig-flt-pci" class="ios-select" style="padding:7px 8px;font-size:13px;">
-              <option value="all" ${sigFltPci === 'all' ? 'selected' : ''}>全部 PCI</option>
             </select>
           </div>
           <input id="sig-flt-q" type="search" class="ios-input" style="padding:8px 11px;font-size:14px;margin-bottom:8px;" placeholder="搜索消息名称、信道、PCI、频点…" value="${esc(sigQuery)}">
@@ -2140,6 +2109,10 @@
         if (hintEl) hintEl.textContent = sigModeHint(sigMode);
       };
       document.getElementById('sig-dur-sel').onchange = (e) => { sigDur = e.target.value; };
+      document.getElementById('sig-strategy-sel').onchange = (e) => {
+        sigStrategy = e.target.value;
+        document.getElementById('sig-strategy-hint').textContent = sigStrategyHint();
+      };
       document.getElementById('sig-profile-sel').onchange = (e) => {
         sigProfile = e.target.value;
         document.getElementById('sig-idle-us').placeholder = `默认 ${sigProfiles[sigProfile].wait}`;
@@ -2149,9 +2122,20 @@
       document.getElementById('sig-flt-rat').onchange = (e) => { sigFltRat = e.target.value; lastSigHash = ''; patchSigLiveDom(); };
       document.getElementById('sig-flt-layer').onchange = (e) => { sigFltLayer = e.target.value; lastSigHash = ''; patchSigLiveDom(); };
       document.getElementById('sig-flt-dir').onchange = (e) => { sigFltDir = e.target.value; lastSigHash = ''; patchSigLiveDom(); };
-      document.getElementById('sig-flt-pci').onchange = (e) => { sigFltPci = e.target.value; lastSigHash = ''; patchSigLiveDom(); };
+      for (const k of Object.keys(sigCellFilters)) {
+        document.getElementById('sig-flt-'+k).onchange = (e) => {
+          sigCellFilters[k] = e.target.value;
+          lastSigHash = '';
+          patchSigLiveDom();
+        };
+      }
+      document.getElementById('sig-cell-reset').onclick = () => {
+        for (const k of Object.keys(sigCellFilters)) sigCellFilters[k] = 'all';
+        lastSigHash = '';
+        patchSigLiveDom();
+      };
       document.getElementById('sig-flt-q').oninput = (e) => { sigQuery = e.target.value; lastSigHash = ''; patchSigLiveDom(); };
-      syncSigPciSelect();
+      patchSigLiveDom();
 
       document.getElementById('sig-toggle-btn').onclick = async () => {
         if (sigBusy) return;
@@ -2163,6 +2147,7 @@
             return toast('空闲等待需留空或填写 0–5000 的整数（µs）', true);
           }
           sigProfile = document.getElementById('sig-profile-sel').value;
+          sigStrategy = document.getElementById('sig-strategy-sel').value;
           idle.value = sigIdleUs;
         }
         sigBusy = true;
@@ -2183,12 +2168,15 @@
             sigDur = document.getElementById('sig-dur-sel').value;
             sigLim = document.getElementById('sig-lim-sel').value;
             sigEpoch++;
-            const params = { duration: Number(sigDur), limit: Number(sigLim), mode: sigMode, profile: sigProfile };
+            const params = { duration: Number(sigDur), limit: Number(sigLim), mode: sigMode, profile: sigProfile, strategy: sigStrategy };
             if (sigIdleUs !== '') params.idle_us = Number(sigIdleUs);
             const r = await api('sig_start', params);
             sigEpoch++;
             if (r && r.ok) {
-              sigStatus = Object.assign({}, sigStatus || {}, r);
+              sigStatus = r;
+              sigItems = [];
+              sigCellQuality = null;
+              sigCellFilters.index = 'all';
               toast(`已开始信令抓取（${sigModeLabel(sigMode)}）`);
             } else {
               toast('启动失败: ' + ((r && r.error) || '未知错误'), true);
@@ -2209,7 +2197,9 @@
         sigEpoch++;
         if (r && r.ok) {
           sigItems = [];
-          sigStatus = Object.assign({}, sigStatus, r);
+          sigCellQuality = null;
+          sigCellFilters.index = 'all';
+          sigStatus = r;
           lastSigHash = '';
           patchSigLiveDom();
           toast('信令记录已清空');

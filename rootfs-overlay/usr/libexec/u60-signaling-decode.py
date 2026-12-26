@@ -65,17 +65,30 @@ NR_RRC_TYPES = {
     "SIB7": ["SIB7"], "SIB8": ["SIB8"], "SIB9": ["SIB9"],
 }
 
+# Used when the channel is UNKNOWN (e.g. an OTA header version outside the C-side
+# whitelist). Every ASN.1 root is tried with a strict UPER round-trip so a
+# mis-guess cannot produce a plausible-looking tree. LTE also tries NB-IoT roots.
 _FALLBACK_RRC_TYPES = {
     "NR": [
         "SIB5", "SIB4", "SIB3", "SIB2", "SIB1",
         "SIB6", "SIB7", "SIB8", "SIB9",
         "RadioBearerConfig", "RRCReconfiguration", "RRCReconfigurationComplete",
         "UE_NR_Capability", "UE_MRDC_Capability",
+        "DL_DCCH_Message", "UL_DCCH_Message", "DL_CCCH_Message", "UL_CCCH_Message",
+        "UL_CCCH1_Message", "PCCH_Message", "BCCH_DL_SCH_Message", "BCCH_BCH_Message",
     ],
     "LTE": [
         "SystemInformationBlockType1", "UE_EUTRA_Capability",
+        "DL_DCCH_Message", "UL_DCCH_Message", "BCCH_DL_SCH_Message", "PCCH_Message",
+        "DL_CCCH_Message", "UL_CCCH_Message", "BCCH_BCH_Message",
     ],
 }
+
+_NBIOT_FALLBACK_TYPES = [
+    "BCCH_BCH_Message_NB", "BCCH_BCH_Message_TDD_NB", "BCCH_DL_SCH_Message_NB",
+    "PCCH_Message_NB", "DL_CCCH_Message_NB", "DL_DCCH_Message_NB",
+    "UL_CCCH_Message_NB", "UL_DCCH_Message_NB", "SC_MCCH_Message_NB",
+]
 
 _STANDALONE_UL_RRC_TYPES = {
     "RRCReconfigurationComplete", "UE_NR_Capability",
@@ -91,7 +104,19 @@ LTE_RRC_TYPES = {
     "DL_DCCH": ["DL_DCCH_Message"],
     "UL_CCCH": ["UL_CCCH_Message"],
     "UL_DCCH": ["UL_DCCH_Message"],
+    # NB-IoT RRC (TS 36.331 NB-IoT) lives in RRCLTE.NBIOT_RRC_Definitions. The C
+    # side already maps the *_NB PDU ids to these channel names.
+    "BCCH_BCH_NB": ["BCCH_BCH_Message_NB", "BCCH_BCH_Message_TDD_NB"],
+    "BCCH_DL_SCH_NB": ["BCCH_DL_SCH_Message_NB"],
+    "PCCH_NB": ["PCCH_Message_NB"],
+    "DL_CCCH_NB": ["DL_CCCH_Message_NB"],
+    "DL_DCCH_NB": ["DL_DCCH_Message_NB"],
+    "UL_CCCH_NB": ["UL_CCCH_Message_NB"],
+    "UL_DCCH_NB": ["UL_DCCH_Message_NB"],
+    "SC_MCCH_NB": ["SC_MCCH_Message_NB"],
 }
+
+NR_RRC_CONTAINER_FIELDS = ("ul-DCCH-MessageNR-r15", "ul-DCCH-MessageNR-r16")
 
 # 3GPP TS 24.501 Table 9.7.2: infer direction for B800 5GSM when vendor slot has none.
 NAS_5GSM_DIRECTIONS = {
@@ -1204,6 +1229,87 @@ def link_radio(records, metadata):
         radio['summary'] = _radio_label(radio)
 
 
+def _rrc_definition_set(rat, channel):
+    """Return the pycrate ASN.1 definition object for a RAT/channel pair."""
+    if rat == "NR":
+        return decoder_module("NR_RRC", "pycrate_asn1dir.RRCNR").NR_RRC_Definitions
+    module = decoder_module("LTE_RRC", "pycrate_asn1dir.RRCLTE")
+    if channel and str(channel).endswith("_NB"):
+        return module.NBIOT_RRC_Definitions
+    return module.EUTRA_RRC_Definitions
+
+
+def _iter_nr_rrc_containers(node):
+    """Yield (field, bytes) for UL NR RRC messages embedded in LTE RRC MRDC/IRAT IEs.
+
+    TS 36.331 Rel-15/16 carries the NR UL-DCCH-Message in
+    ULInformationTransferMRDC-r15 / ULInformationTransferIRAT-r16 as an OCTET
+    STRING. Downlink NR RRC goes over NR SRB (0xB821) and has no LTE container.
+    """
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in NR_RRC_CONTAINER_FIELDS and isinstance(value, dict) and isinstance(value.get("hex"), str):
+                try:
+                    yield key, bytes.fromhex(value["hex"])
+                except ValueError:
+                    continue
+            else:
+                yield from _iter_nr_rrc_containers(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _iter_nr_rrc_containers(item)
+
+
+def _decode_nr_rrc_container(blob):
+    definitions = decoder_module("NR_RRC", "pycrate_asn1dir.RRCNR").NR_RRC_Definitions
+    pdu = definitions.UL_DCCH_Message
+    pdu.from_uper(blob)
+    value = pdu()
+    name = rrc_message_name(value) or "UL_DCCH_Message"
+    return {
+        "decoded": True,
+        "name": name,
+        "rrc_name": name,
+        "asn1_type": "UL_DCCH_Message",
+        "value": json_value(value),
+        "text": pdu.to_asn1(),
+    }
+
+
+def _attach_nr_rrc_containers(result):
+    """Decode UL NR RRC containers already carried inside a decoded LTE RRC message."""
+    containers = list(_iter_nr_rrc_containers(result.get("value")))
+    if not containers:
+        return
+    embedded = []
+    for field, blob in containers:
+        item = {"field": field, "length": len(blob)}
+        try:
+            item.update(_decode_nr_rrc_container(blob))
+        except Exception as exc:
+            item.update(decoded=False, reason="nr_rrc_decode_failed",
+                        error="%s: %s" % (type(exc).__name__, exc))
+        embedded.append(item)
+    result["embedded_nr_rrc"] = embedded
+    names = []
+    for item in embedded:
+        if item.get("decoded") and item.get("name") and item["name"] not in names:
+            names.append(item["name"])
+    if names:
+        base = result.get("name") or ""
+        result["name"] = ("%s / NR %s" % (base, " + ".join(names))) if base else ("NR " + " + ".join(names))
+    parts = [result.get("text") or ""] if result.get("text") else []
+    for index, item in enumerate(embedded, 1):
+        if item.get("decoded"):
+            parts.append("\n=== Embedded NR RRC #%d: %s ===\n%s" % (
+                index, item.get("name") or "NR RRC", item.get("text") or ""))
+        else:
+            parts.append("\n=== Embedded NR RRC #%d: 解码失败（%s）===" % (
+                index, item.get("error") or item.get("reason")))
+    if parts:
+        result["text"] = "\n".join(parts)
+
+
 def decode_rrc(record):
     if record.get("incomplete_segments"):
         missing = int(record.get("missing_mask") or 0)
@@ -1256,11 +1362,13 @@ def decode_rrc(record):
     channel = record.get("channel")
     candidates = {"NR": NR_RRC_TYPES, "LTE": LTE_RRC_TYPES}.get(rat, {}).get(channel)
     strict_roundtrip = False
+    fallback = False
     if not candidates and rat == "NR" and record.get("pdu_id") == 22:
         candidates = ["SIB5"]
     elif not candidates:
         candidates = _FALLBACK_RRC_TYPES.get(rat)
         strict_roundtrip = True
+        fallback = True
     if not candidates:
         return {
             "decoded": False,
@@ -1270,12 +1378,12 @@ def decode_rrc(record):
         }
 
     payload = bytes.fromhex(record.get("payload_hex", ""))
-    if rat == "NR":
-        definitions = decoder_module("NR_RRC", "pycrate_asn1dir.RRCNR").NR_RRC_Definitions
-    else:
-        definitions = decoder_module("LTE_RRC", "pycrate_asn1dir.RRCLTE").EUTRA_RRC_Definitions
+    attempts = [(type_name, _rrc_definition_set(rat, channel)) for type_name in candidates]
+    if fallback and rat == "LTE":
+        nb_defs = decoder_module("LTE_RRC", "pycrate_asn1dir.RRCLTE").NBIOT_RRC_Definitions
+        attempts.extend((type_name, nb_defs) for type_name in _NBIOT_FALLBACK_TYPES)
     errors = []
-    for type_name in candidates:
+    for type_name, definitions in attempts:
         try:
             pdu = getattr(definitions, type_name)
             pdu.from_uper(payload)
@@ -1357,6 +1465,7 @@ def decode_rrc(record):
                         result["nas_encrypted"] = False
                         result["nas_decrypted"] = True
                         result["message"] = "外层 RRC ASN.1 与内嵌加密 NAS 已解密并完整解码。"
+            _attach_nr_rrc_containers(result)
             return result
         except Exception as exc:
             errors.append({"asn1_type": type_name, "error": "%s: %s" % (type(exc).__name__, exc)})
@@ -1916,7 +2025,9 @@ def _nr_cell_context(r, cells):
     The upper 24 bits in the observed 60-bit field carry PLMN BCD. Keep
     the full field private; use a capture-local ordinal to distinguish reuse.
     """
-    if (r.get('rat') != 'NR' or r.get('log_id') != 'B821' or r.get('version') != 26
+    if (r.get('rat') != 'NR' or r.get('layer', 'RRC') != 'RRC'
+            or r.get('log_id') != 'B821' or r.get('version') != 26
+            or type(r.get('pci')) is not int or type(r.get('arfcn')) is not int
             or not r.get('capture_id') or r.get('opaque') or r.get('diag_observed')):
         return None
     try:
@@ -1933,7 +2044,7 @@ def _nr_cell_context(r, cells):
             return None
         mapping = cells.setdefault(r['capture_id'], {})
         index = mapping.setdefault((packed, pci, freq), len(mapping)+1)
-        return dict(index=index, plmn=plmn, pci=pci, arfcn=freq, source='b821_v26')
+        return dict(index=index, rat='NR', plmn=plmn, pci=pci, arfcn=freq, source='b821_v26')
     except (TypeError, ValueError):
         return None
 
@@ -2078,6 +2189,124 @@ def _link_observations(records, metadata):
                                   candidate_name=child['name'], observation_link='candidate')
 
 
+def _cell_key(record, clock):
+    """Never infer a NAS cell from proximity, the SIM, or a decoded child."""
+    cid = record.get('capture_id')
+    rat = record.get('rat')
+    if rat not in ('NR', 'LTE'):
+        rat = 'unknown'
+    if record.get('layer') == 'RRC' and not (record.get('diag_observed') or record.get('opaque')):
+        cell = clock.get('radio_context')
+        if cell:
+            return cid, rat, cell['index'], cell['plmn'], cell['pci'], cell['arfcn'], cell['source']
+        pci, freq = record.get('pci'), record.get('arfcn')
+        if (rat != 'unknown' and type(pci) is int and type(freq) is int
+                and 0 <= pci <= (1007 if rat == 'NR' else 503)
+                and 0 < freq <= (3279165 if rat == 'NR' else 262143)):
+            return cid, rat, None, None, pci, freq, 'rrc'
+    return cid, rat, None, None, None, None, 'unknown'
+
+
+def _fixed_status(record):
+    if record.get('diag_observed') or record.get('opaque'):
+        return 'unknown'
+    if record.get('truncated') or record.get('incomplete_segments'):
+        return 'truncated'
+    if (record.get('rat') not in ('NR', 'LTE')
+            or record.get('layer') not in ('RRC', 'NAS', '5GMM', '5GSM', 'EMM', 'ESM')):
+        return 'unknown'
+
+
+def _decode_status(record, detail):
+    # The RRC envelope may be successfully parsed even with protected children.
+    # Decoding just a standalone security header is not a payload decode.
+    flow = detail.get('_flow', detail)
+    reason = flow.get('reason')
+    if reason in ('incomplete_segments', 'truncated_rrc'):
+        return 'truncated'
+    if (reason in ('ciphered_nas', 'diag_metadata_only', 'decoder_unavailable',
+                   'ambiguous_lte_nas_direction', 'unsupported_rrc_channel',
+                   'unsupported_layer', 'unsupported_nas_rat') or
+            (record.get('layer') != 'RRC' and detail.get('nas_encrypted') and not detail.get('nas_decrypted'))):
+        return 'unknown'
+    if flow.get('decoded') is True:
+        return 'success'
+    return 'failed' if flow.get('decoded') is False else 'pending'
+
+
+class CellQuality:
+    """Incremental counts for stored rows, not just the NAMES tail (INDEX_LOCK).
+
+    The worker may decode a key once for many rows across different cells.
+    Keep one group reference per eligible row, and retain only the outcome
+    after the bounded name/detail caches evict the decoded body.
+    """
+    counts = ('total', 'success', 'failed', 'pending', 'truncated', 'unknown')
+    dimensions = ('capture_id', 'rat', 'index', 'plmn', 'pci', 'arfcn', 'source')
+
+    def __init__(self):
+        self.groups = {}
+        self.members = {}
+        self.outcomes = {}
+
+    def status(self, record, key):
+        return _fixed_status(record) or self.outcomes.get(key, 'pending')
+
+    def update(self, key, record, detail):
+        members = self.members.get(key)
+        if not members:
+            return
+        old = self.outcomes.get(key, 'pending')
+        new = _decode_status(record, detail)
+        if new != old:
+            self.outcomes[key] = new
+            for group in members:
+                group[old] -= 1
+                group[new] += 1
+
+    def add(self, key, record, clock):
+        cell = _cell_key(record, clock)
+        group = self.groups.get(cell)
+        if group is None:
+            group = dict(zip(self.dimensions, cell))
+            group.update(dict.fromkeys(self.counts, 0))
+            self.groups[cell] = group
+        status = _fixed_status(record)
+        if not status:
+            if key not in self.members:
+                self.members[key] = []
+                cached = NAME_CACHE.get(key)
+                if cached and cached[2]:
+                    self.outcomes[key] = _decode_status(record, cached[2])
+            self.members[key].append(group)
+            status = self.outcomes.get(key, 'pending')
+        group['total'] += 1
+        group[status] += 1
+
+    def remove(self, key, record, clock):
+        cell = _cell_key(record, clock)
+        group = self.groups[cell]
+        group['total'] -= 1
+        group[self.status(record, key)] -= 1
+        if not group['total']:
+            del self.groups[cell]
+        if not _fixed_status(record):
+            self.members[key].remove(group)
+            if not self.members[key]:
+                del self.members[key]
+                self.outcomes.pop(key, None)
+
+    def snapshot(self, pending):
+        groups = [dict(group) for group in self.groups.values()]
+        ids = {g['capture_id'] for g in groups}
+        if len(ids) == 1:
+            for g in groups:
+                g.pop('capture_id')  # the common capture scope is sent once
+        totals = {k: sum(g[k] for g in groups) for k in self.counts}
+        return dict(totals, groups=groups, index_pending=pending,
+                    capture_id=ids.pop() if len(ids) == 1 else None)
+
+
 class CaptureIndex:
     """Index complete JSONL records from one capture, advancing in bounded batches."""
     def __init__(self):
@@ -2089,6 +2318,7 @@ class CaptureIndex:
         self.crypto_fp = ''
         self.entries = {}
         self.clocks = CaptureClocks()
+        self.quality = CellQuality()
         self.signals = {}
         self.context = {}
         self.last_nas = None
@@ -2134,19 +2364,23 @@ class CaptureIndex:
             try:
                 record = json.loads(line)
                 seq = record.get('seq') if isinstance(record, dict) else None
-                if type(seq) is not int or seq <= 0:
+                if (type(seq) is not int or seq <= 0 or
+                        not isinstance(record.get('capture_id'), (str, type(None)))):
                     continue
                 key = detail_cache_key(record)
             except (ValueError, TypeError, RecursionError):
                 continue
             eligible = not record.get('diag_observed') and (
                 record.get('layer') != 'RRC' or record.get('channel') in NAMES_RRC_CHANNELS)
+            if seq in self.entries:
+                self.quality.remove(self.entries[seq][2], *self.signals[seq])
             self.entries[seq] = (start, len(line), key, eligible)
             # Store only scalar evidence, never full raw or decoded bodies.
             meta = {k:record[k] for k in ('capture_id','rat','layer','direction','log_id','diag_observed','channel','name',
                     'diag_item_len','dropped_in_zlog','truncated','incomplete_segments','diag_ambiguous',
-                    'recv_mono_us','recv_mono_ms','source','opaque') if k in record}
+                    'recv_mono_us','recv_mono_ms','source','opaque','pci','arfcn') if k in record}
             self.signals[seq] = (meta, self.clocks.observe(record))
+            self.quality.add(key, *self.signals[seq])
             identity = record.get('capture_id')
             if cur_fp:
                 _observe_record_nas(identity, record)
@@ -2188,8 +2422,7 @@ class CaptureIndex:
                 self.last_nas = None
             if len(self.entries) > INDEX_LIMIT:
                 oldest = next(iter(self.entries))
-                self.entries.pop(oldest)
-                self.signals.pop(oldest, None)
+                self.quality.remove(self.entries.pop(oldest)[2], *self.signals.pop(oldest))
                 self.context.pop(oldest, None)
         self.pending = (self.offset >= stop or scanned == 2048) and self.offset < self.size
 
@@ -2323,7 +2556,7 @@ def update_worker_state(**changes):
 
 def detail_cache_key(record):
     parts = [
-        12,
+        13,
         record.get("direction"),
         record.get("rat"),
         record.get("layer"),
@@ -2382,7 +2615,7 @@ def _flow_cache(record, detail):
     # Content-only fields: never store a capture ID, sequence or a pairing
     # in the shared decoder cache. Fingerprints stay inside the worker.
     fields = {k: detail[k] for k in ('decoded', 'reason', 'rrc_name', 'rrc_tx', 'rrc_prefix_type', 'radio',
-                                     'outer_name', 'inner_name') if detail.get(k) is not None}
+                                     'outer_name', 'inner_name', 'embedded_nr_rrc') if detail.get(k) is not None}
     if record.get('layer') == 'RRC' and detail.get('embedded_nas'):
         fields['embedded_nas'] = detail['embedded_nas']
         blobs = list(_embedded_blobs(detail.get('value')))
@@ -2407,6 +2640,8 @@ def decode_record_cached(record):
     key = detail_cache_key(record)
     cached = cached_detail(key)
     if cached is not None:
+        with INDEX_LOCK:
+            CAPTURE_INDEX.quality.update(key, record, cached)
         return cached, True
     try:
         with redirect_stdout(sys.stderr):
@@ -2419,7 +2654,7 @@ def decode_record_cached(record):
     except Exception as exc:
         detail = {
             "decoded": False,
-            "reason": "decoder_exception",
+            "reason": "decoder_unavailable" if isinstance(exc, ImportError) else "decoder_exception",
             "message": "解码器异常，原始信令仍可查看。",
             "error": "%s: %s" % (type(exc).__name__, exc),
         }
@@ -2447,6 +2682,8 @@ def decode_record_cached(record):
         NAME_CACHE_GEN += 1
         if len(NAME_CACHE) > NAME_CACHE_LIMIT:
             NAME_CACHE.pop(next(iter(NAME_CACHE)))
+    with INDEX_LOCK:
+        CAPTURE_INDEX.quality.update(key, record, detail)
     with STATE_LOCK:
         WORKER_STATE["decoded_records"] += 1
     return detail, False
@@ -2590,7 +2827,7 @@ def decode_names(path, limit, lane=None, *, cached_only=False):
         except FileNotFoundError:
             CAPTURE_INDEX.__init__()
             rows = []
-        pending = CAPTURE_INDEX.pending
+        quality = CAPTURE_INDEX.quality
     for key, record in misses:
         if lane is None:
             decode_record_cached(record)
@@ -2601,6 +2838,13 @@ def decode_names(path, limit, lane=None, *, cached_only=False):
         nc_gen = NAME_CACHE_GEN
     contexts = {}
     with INDEX_LOCK:
+        if CAPTURE_INDEX.quality is not quality:
+            # Capture rotated while the decode lane was busy. Do not join
+            # reused sequence numbers to the new capture's metadata.
+            return {'ok': False, 'error': 'capture_changed'}
+        summary = quality.snapshot(CAPTURE_INDEX.pending)
+        statuses = {seq: quality.status(signals[seq][0], key)
+                    for seq, key, _ in row_contexts if seq in signals}
         for seq, _, context in row_contexts:
             if context is not None:
                 identity, received, _, direction, layer, rat = context
@@ -2625,6 +2869,8 @@ def decode_names(path, limit, lane=None, *, cached_only=False):
                     item.update({k: v for k, v in flow.items() if not k.startswith('_')})
                     if 'embedded_nas' in item:
                         item['embedded_nas'] = [dict(v) for v in item['embedded_nas']]
+                    if 'embedded_nr_rrc' in item:
+                        item['embedded_nr_rrc'] = [dict(v) for v in item['embedded_nr_rrc']]
                 if hint and hint.get('paired_plain_nas'):
                     if item.get('nas_encrypted') and not item.get('nas_decrypted'):
                         n_lbl = (name_snap.get(hint['nas_key']) or (None,))[0] or hint['nas_label']
@@ -2640,15 +2886,17 @@ def decode_names(path, limit, lane=None, *, cached_only=False):
                 metadata[str(seq)] = item
     scoped = {}
     for seq, (record, clock) in signals.items():
+        item = metadata.setdefault(str(seq), {})
+        item['decode_status'] = statuses[seq]
         if record.get('capture_id'):
-            item = metadata.setdefault(str(seq), {})
             item.update(clock, capture_id=record['capture_id'])
             scoped[seq] = record
     _link_embedded(row_contexts, name_snap, metadata, scoped)
     _link_observations(scoped, metadata)
     _attach_network(path, scoped, metadata)
     return {'ok': True, 'names': names, 'directions': directions, 'metadata': metadata,
-            'records': len(rows), 'index_pending': pending, 'cache_entries': len(DETAIL_CACHE)}
+            'records': len(rows), 'index_pending': summary['index_pending'],
+            'cell_quality': summary, 'cache_entries': len(DETAIL_CACHE)}
 
 
 def decoder_module(label, module_name):
@@ -2737,7 +2985,8 @@ def with_nas_hint(record, detail, path=None):
 def _detail_evidence(record, detail):
     # Cache entries are shared across captures: only attach window-dependent
     # fields to a copy. Do not trigger background decoding from a detail call.
-    out = dict(detail, evidence=_evidence(record, detail))
+    out = dict(detail, evidence=_evidence(record, detail),
+               decode_status=_fixed_status(record) or _decode_status(record, detail))
     seq = record.get('seq')
     if record.get('capture_id') and type(seq) is int:
         with INDEX_LOCK:
@@ -2745,7 +2994,7 @@ def _detail_evidence(record, detail):
             if entry and entry[0].get('capture_id') == record['capture_id']:
                 out.update(entry[1])
         if record.get('diag_observed') or detail.get('embedded_nas') or detail.get('radio') or record.get('layer') == 'NAS':
-            meta = decode_names(CAPTURE_PATH, 2000, cached_only=True)['metadata'].get(str(seq), {})
+            meta = decode_names(CAPTURE_PATH, 2000, cached_only=True).get('metadata', {}).get(str(seq), {})
             if meta.get('capture_id') == record['capture_id']:
                 for k in ('qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'parent_seq', 'inner_seq', 'embedded_nas', 'radio', 'candidate_parent_seq',
                           'candidate_child_index', 'candidate_name', 'observation_link', 'hint_evidence'):
@@ -2771,9 +3020,13 @@ def worker_response(command, lane):
                 'seq': sequence}
     if record.get('diag_observed') is True:
         return {'ok': True, 'record': record, 'detail': _detail_evidence(record, diag_metadata_detail(record))}
-    detail = cached_detail(detail_cache_key(record))
+    key = detail_cache_key(record)
+    detail = cached_detail(key)
     cache_hit = detail is not None
-    if not cache_hit:
+    if cache_hit:
+        with INDEX_LOCK:
+            CAPTURE_INDEX.quality.update(key, record, detail)
+    else:
         if not lane.detail_slots.acquire(blocking=False):
             return {'ok': False, 'error': 'worker_busy', 'seq': sequence}
         try:
@@ -2848,6 +3101,12 @@ def _response_frame(response):
             if radio:
                 item['radio'] = {'summary':radio['summary'], 'compact':True}
         wire = encode(response)
+    if len(wire) > MAX_RESPONSE and response.get('cell_quality', {}).get('groups'):
+        # Do not truncate groups silently or lose an otherwise usable NAMES
+        # page. A missing groups list explicitly selects the window fallback.
+        totals = dict(response['cell_quality'], groups_omitted=True)
+        totals.pop('groups')
+        wire = encode(dict(response, cell_quality=totals))
     if len(wire) > MAX_RESPONSE:
         return b'{"ok":false,"error":"response_too_large"}\n'
     return wire
@@ -3055,6 +3314,8 @@ def _load_records_and_details(path, decode_details=True):
         item['evidence'] = _evidence(record, item)
         if 'embedded_nas' in item:
             item['embedded_nas'] = [dict(v) for v in item['embedded_nas']]
+        if 'embedded_nr_rrc' in item:
+            item['embedded_nr_rrc'] = [dict(v) for v in item['embedded_nr_rrc']]
         if type(seq) is not int or seq <= 0:
             continue
         by_seq[seq] = record
@@ -3101,7 +3362,7 @@ def export_decoded_jsonl(path, out_stream):
             'asn1_type', 'decoder_class', 'nas_encrypted', 'nas_decrypted',
             'cipher_alg', 'inferred_name', 'inference_seq', 'inference_delay_ms',
             'psi', 'pti', 'cause_code', 'cause_text', 'rrc_prefix_type',
-            'embedded_nas', 'security_header_type', 'security_header_label',
+            'embedded_nas', 'embedded_nr_rrc', 'security_header_type', 'security_header_label',
             'partial_decoded', 'ue_nr_release', 'ue_nr_bands',
             'radio_context', 'qfis', 'bearer_chain', 'copy_window', 'copy_delta_us', 'radio', 'rrc_tx', 'rrc_name', 'parent_seq', 'inner_seq', 'outer_name', 'inner_name', 'paired_plain_nas',
             'network_events', 'network_evicted', 'evidence', 'hint_evidence', 'candidate_parent_seq', 'candidate_child_index', 'candidate_name',
@@ -3237,6 +3498,10 @@ def _format_pcapng_comment(record, detail):
                   'outer_name', 'inner_name', 'psi', 'pti', 'clock_status', 'clock_epoch', 'modem_relative_us'):
         if det.get(field) is not None:
             parts.append('%s=%s' % (field, det[field]))
+    for child in det.get('embedded_nr_rrc') or ():
+        parts.append('embeddedNR=' + str(child.get('name') or 'NR-RRC'))
+        if not child.get('decoded'):
+            parts.append('embeddedNR_error=' + str(child.get('reason') or child.get('error') or 'decode_failed'))
     for child in det.get('embedded_nas') or ():
         parts.append('embedded=' + str(child.get('name') or 'NAS'))
         for field in ('direct_seq', 'inner_seq', 'observation_seq', 'observation_link', 'evidence', 'qfis', 'copy_window', 'copy_delta_us'):

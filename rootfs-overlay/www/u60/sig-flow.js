@@ -4,6 +4,279 @@
 'use strict';
 const normalize = name => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const num = x => Number.isInteger(x) ? x : null;
+
+// Limits apply to saved rows and the on-disk output, not payload bytes or
+// the size of the (possibly filtered) list window. A null ETA is intentional.
+function captureCapacity(st = {}) {
+  const valid = n => Number.isFinite(n) && n >= 0;
+  const meter = (used, limit) => valid(used) && valid(limit) && limit > 0
+    ? {used, limit, percent:Math.min(100, Math.floor(used * 1000 / limit) / 10)} : null;
+  const records = meter(st.count, st.max_records), bytes = meter(st.output_bytes, st.byte_limit);
+  const timer = st.running && st.duration_sec > 0 && valid(st.remaining_sec) ? st.remaining_sec : null;
+  let eta = null;
+  if (st.running && st.capture_ready !== false) {
+    const limits = [records, bytes].filter(Boolean);
+    if (limits.some(m => m.used >= m.limit)) eta = 0;
+    else if (valid(st.capacity_eta_sec)) eta = st.capacity_eta_sec;
+    else if (st.capacity_eta_sec === undefined) {
+      const elapsed = valid(st.elapsed_sec) ? st.elapsed_sec : st.started_ts > 0 ? st.updated_ts - st.started_ts : 0;
+      const remaining = limits.filter(m => m.used > 0).map(m => (m.limit - m.used) * elapsed / m.used);
+      if (valid(elapsed) && elapsed > 0 && remaining.length) eta = Math.ceil(Math.min(...remaining));
+    }
+  }
+  return {records, bytes, eta, timer};
+}
+
+const retentionCategories = [['paging','Paging'],['sib','SIB'],['mib','MIB'],['aux','AUX'],
+  ['measurement','测量'],['critical','关键专用信令'],['other','其他']];
+function retentionOf(st) {
+  return (st.strategy === 'smart' || st.strategy === 'priority') && st.retention_v2 &&
+    typeof st.retention_v2 === 'object' && !Array.isArray(st.retention_v2) ? st.retention_v2 : null;
+}
+
+// Before start, describe the selected policy. During capture never claim that
+// an older collector is applying the new rules without a matching status.
+function strategyHint(strategy, st = {}, t = s => s) {
+  if (strategy !== 'smart' && strategy !== 'priority') return '';
+  const smart = strategy === 'smart';
+  const base = smart ? t('Paging 和 SIB 各限 20%，为专用信令预留 40%。') :
+    t('Paging 和 SIB 各限 5%，为专用信令预留 80%。');
+  const v = strategy === st.strategy && retentionOf(st);
+  if (st.running && !v) return base;
+  const interval = v ? v.paging_interval_ms : smart ? 2000 : 5000;
+  const paging = Number.isFinite(interval) && interval > 0 ? `${t('同一小区 Paging 最短间隔')} ${interval/1000} s。` : '';
+  return base + (v ? '' : t('新版：')) + paging + t('未匹配 AUX 仅保留稀疏样本，其余聚合。首份 MIB/SIB 可在公共区内超出分类上限，不占专用预留。测量报告在专用区内单独限额。');
+}
+
+const metricFormat = new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2});
+const timingNames = {global_gap:'全局槽间隔',burst_gap:'连续轮询间隔',idle_gap:'等待后间隔',
+  global_query:'全局查询',dedicated_query:'专槽查询',poll:'整轮查询'};
+const logIdNames = {
+  B821:'NR RRC 空口', B80A:'5GMM 下行', B80B:'5GMM 上行', B800:'5GSM 下行', B801:'5GSM 上行',
+  B0C0:'LTE RRC 空口', B0EC:'LTE EMM 下行', B0ED:'LTE EMM 上行', B0E2:'LTE ESM 下行', B0E3:'LTE ESM 上行'
+};
+const formatLogId = id => { const k = String(id || '').toUpperCase(); return logIdNames[k] ? `${k} · ${logIdNames[k]}` : String(id || ''); };
+
+// Keep the disclosure, table rows and scroll containers alive across polls.
+function renderMetrics(root, st, labels) {
+  if (!root) return;
+  const doc = root.ownerDocument;
+  const add = (parent, tag, cls, text) => {
+    const el = doc.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    parent.appendChild(el);
+    return el;
+  };
+  const set = (el, v) => { if (el.textContent !== v) el.textContent = v; };
+  const n = v => Number.isFinite(v) ? metricFormat.format(v) : '—';
+  let ui = root.__metrics;
+  if (!ui) {
+    if (!doc.getElementById('u60-metric-style')) {
+      const style = add(doc.head,'style');
+      style.id = 'u60-metric-style';
+      style.textContent = `
+.u60-metric{container-type:inline-size;min-width:0;max-width:100%;font:13px/1.5 system-ui,'Microsoft YaHei',sans-serif;font-variant-numeric:tabular-nums;text-align:left;white-space:normal;--ml:#8496ad38}
+.u60-metric [hidden]{display:none!important}
+.u60-metric .sm-top{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,126px),1fr));gap:1px;border:1px solid var(--ml);border-radius:9px;overflow:hidden;background:#859bb00c}
+.u60-metric .sm-value{padding:6px 11px;box-shadow:0 0 0 1px var(--ml);min-width:0;overflow-wrap:anywhere}
+.u60-metric .sm-value span,.u60-metric .sm-meta span{font-size:11.5px;opacity:.78}
+.u60-metric .sm-value strong{display:block;font:650 15.5px/1.35 system-ui,sans-serif;font-variant-numeric:tabular-nums;margin-top:1px;color:inherit}
+.u60-metric .sm-warn{background:#e78a171a;box-shadow:inset 3px 0 #d98113}
+.u60-metric .sm-meta{display:flex;flex-wrap:wrap;gap:4px 16px;margin:5px 1px;align-items:center;font-size:12px}
+.u60-metric .sm-meta>div{display:flex;gap:7px;align-items:baseline;flex-wrap:wrap}
+.u60-metric .sm-meta b{font-weight:550;color:inherit}
+.u60-metric details{padding:0;margin:0;border:0;background:none}
+.u60-metric summary{display:list-item;cursor:pointer;list-style:revert;font-weight:600;font-size:12.5px;line-height:1.5;padding:3px 0;opacity:.88;user-select:none}
+.u60-metric summary::marker{color:#159b87}
+.u60-metric .sm-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,455px),1fr));gap:14px;margin:5px 0 12px}
+.u60-metric .sm-panel{min-width:0;overflow:hidden;border:1px solid var(--ml);border-radius:9px}
+.u60-metric .sm-caption{display:flex;align-items:center;gap:8px;padding:10px 13px;font-weight:650;font-size:14px}
+.u60-metric .sm-caption:before{content:'';width:3px;height:14px;border-radius:2px;background:#159b87}
+.u60-metric .sm-caption span{font-size:12px;font-weight:400;opacity:.8;margin-left:auto}
+.u60-metric .sm-scroll{overflow-x:auto;max-width:100%}
+.u60-metric table.sm-table{display:table;width:100%;table-layout:auto;border-spacing:0;border-collapse:collapse;margin:0;padding:0;background:none;color:inherit;font:inherit;border:0;box-shadow:none}
+.u60-metric .sm-table thead{display:table-header-group}.u60-metric .sm-table tbody{display:table-row-group}
+.u60-metric .sm-table tr{display:table-row;background:none;border:none;box-shadow:none}
+.u60-metric .sm-table :is(th,td){display:table-cell;white-space:nowrap;text-align:right;vertical-align:middle;padding:7px 12px;font:inherit;line-height:1.4;color:inherit;background:none;border:0;border-top:1px solid var(--ml);font-variant-numeric:tabular-nums}
+.u60-metric .sm-table thead th{font-size:12px;font-weight:600;background:#8496ad14}
+.u60-metric .sm-table th:first-child{text-align:left;font-weight:550}
+.u60-metric .sm-time tr>:nth-child(3){background:#159b8712;font-weight:650}
+.u60-metric .sm-logs tr>:nth-child(5){border-left:1px solid var(--ml)}
+.u60-metric .sm-logs tbody th{font-family:ui-monospace,Consolas,monospace;letter-spacing:.03em}
+.u60-metric .sm-table tbody tr:hover{background:#159b8712}
+.u60-metric .sm-empty{opacity:.55}
+.u60-metric .sm-foot{font-size:12px;line-height:1.6;padding:8px 12px;border-top:1px solid var(--ml);opacity:.8}
+@container (max-width:540px){.u60-metric .sm-top{display:flex;flex-wrap:wrap}.u60-metric .sm-value{box-sizing:border-box;flex:1 1 45%}}
+@container (max-width:540px){.u60-metric .sm-grid{gap:10px}.u60-metric .sm-table :is(th,td){padding:7px 5px;font-size:12px}.u60-metric .sm-meta{gap:4px 14px}.u60-metric .sm-value{padding:7px 10px}.u60-metric .sm-value strong{font-size:16px}.u60-metric .sm-caption{padding:8px 10px}}
+`;
+    }
+    root.textContent = '';
+    root.classList.add('u60-metric');
+    const top = add(root,'div','sm-top'), meta = add(root,'div','sm-meta');
+    const detail = add(root,'details');
+    add(detail,'summary','', '采样间隔与分日志统计');
+    const grid = add(detail,'div','sm-grid');
+    const panel = (cls,title,unit,headers,note) => {
+      const box = add(grid,'div','sm-panel');
+      add(add(box,'div','sm-caption',title),'span','',unit);
+      const scroll = add(box,'div','sm-scroll');
+      const table = add(scroll,'table','sm-table '+cls);
+      table.setAttribute('aria-label',title+' · '+unit);
+      const head = add(add(table,'thead'),'tr');
+      for (const h of headers) add(head,'th','',h).scope = 'col';
+      const body = add(table,'tbody');
+      add(box,'div','sm-foot',note);
+      return {box,body,rows:[]};
+    };
+    ui = root.__metrics = {top,meta,detail,values:[],fields:[],
+      timing:panel('sm-time','采样耗时','单位：µs',['采样项','P50','P99','最大值','样本数'],
+        'P50、P99 取最近 1,024 个样本；最大值和样本数按全程统计。'),
+      logs:panel('sm-logs','分日志统计','单位：条',['日志 ID','ZLOG','DCI','AUX 明文','匹配','未匹配'],
+        '— 表示无匹配数据。未匹配不等于空口丢包。'),
+      extra:add(detail,'div','sm-meta'),diagnostics:[]};
+  }
+  const fields = (parent, slots, pairs, primary = false) => {
+    pairs = pairs.filter(Boolean);
+    parent.hidden = !pairs.length;
+    pairs.forEach(([label,text,warn],i) => {
+      if (!slots[i]) {
+        const el = add(parent,'div');
+        slots[i] = {el,key:add(el,'span'),value:add(el,primary ? 'strong' : 'b')};
+      }
+      const {el,key,value} = slots[i];
+      el.hidden = false;
+      el.className = (primary ? 'sm-value' : '') + (warn ? ' sm-warn' : '');
+      set(key,label); set(value,text);
+    });
+    for (let i=pairs.length; i<slots.length; i++) slots[i].el.hidden = true;
+  };
+  fields(ui.top,ui.values,[['输出记录',n(st.count ?? 0)+' 条'],['原始数据',labels.bytes],
+    st.global_gap_samples ? ['全局槽间隔 P99',n(st.global_gap_p99_us)+' µs'] :
+      st.poll_p99_us != null && ['轮询 P99',n(st.poll_p99_us)+' µs'],
+    st.dci_enabled && ['4G DCI',n(st.dci_records ?? 0)+' 条'],
+    st.diag_enabled && ['DIAG 观测',n(st.diag_observed ?? 0)+' 条'],
+    ['错误',n(st.errors ?? 0),st.errors > 0],
+    st.running && st.duration_sec > 0 && ['定时剩余',n(st.remaining_sec)+' 秒']],true);
+  fields(ui.meta,ui.fields,[['模式',labels.mode],labels.profile && ['轮询',labels.profile],
+    st.idle_wait_us != null && ['空闲等待',n(st.idle_wait_us)+' µs'],
+    (st.prewarm_count != null || st.prewarm_active) && [st.running && st.prewarm_active ? '采集预热中' : '采集预热',n(st.prewarm_count ?? 0)+' 次'],
+    labels.strategy && ['保存',labels.strategy],st.diag_enabled && ['已匹配',n(st.zlog_matched ?? 0)],
+    st.diag_enabled && ['未匹配',n(st.zlog_missed ?? 0)],
+    st.ring_dropped > 0 && ['环队列丢弃',n(st.ring_dropped),true],
+    st.diag_queue_dropped > 0 && ['DIAG 队列丢弃',n(st.diag_queue_dropped),true],
+    st.diag_shutdown_timeout && ['DIAG','退出超时',true]]);
+  const fill = ({box,body,rows},data) => {
+    box.hidden = !data.length;
+    data.forEach((row,i) => {
+      if (!rows[i]) {
+        const tr = add(body,'tr');
+        const cells = row.map((_,j)=>add(tr,j ? 'td':'th'));
+        cells[0].scope = 'row';
+        rows[i] = {tr,cells};
+      }
+      const {tr,cells} = rows[i];
+      tr.hidden = false;
+      row.forEach((val,j)=>{
+        set(cells[j],j ? n(val) : val);
+        cells[j].className = j && !Number.isFinite(val) ? 'sm-empty' : '';
+      });
+    });
+    for (let i=data.length;i<rows.length;i++) rows[i].tr.hidden = true;
+  };
+  fill(ui.timing,Object.keys(timingNames).filter(k=>st[k+'_samples'] > 0).map(k=>
+    [timingNames[k],st[k+'_p50_us'],st[k+'_p99_us'],st[k+'_max_us'],st[k+'_samples']]));
+  fill(ui.logs,Object.entries(st.by_log_id || {}).map(([id,x])=>[formatLogId(id),x.zlog_records,x.dci_records,x.aux_records,
+    x.diag_observed ? x.zlog_matched : null,x.diag_observed ? x.zlog_missed : null]));
+  fields(ui.extra,ui.diagnostics,[st.diag_enabled && st.diag_batch_max != null && ['DIAG 单次回调峰值',n(st.diag_batch_max)],
+    st.diag_enabled && st.diag_ambiguous != null && ['多候选或仅前缀匹配',n(st.diag_ambiguous)],
+    st.diag_delay_p50_ms != null && ['DIAG − ZLOG 时差',`P50 ${n(st.diag_delay_p50_ms)} ms · P99 ${n(st.diag_delay_p99_ms)} ms`]]);
+  ui.detail.hidden = ui.timing.box.hidden && ui.logs.box.hidden && ui.extra.hidden;
+}
+
+// Shared telemetry uses text nodes only. Keep disclosure controls and scroll
+// positions alive when either client polls, including while a filter is active.
+function renderCapture(root, st = {}, _items = [], _cellQuality, t = s => s) {
+  if (!root) return;
+  const doc = root.ownerDocument;
+  const add = (parent, tag, cls) => {
+    const el = doc.createElement(tag);
+    if (cls) el.className = cls;
+    parent.appendChild(el);
+    return el;
+  };
+  let ui = root.__capture;
+  if (!ui) {
+    if (!doc.getElementById('u60-capture-style')) {
+      const style = add(doc.head,'style');
+      style.id = 'u60-capture-style';
+      style.textContent = `
+.u60-capture{font:12.5px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums;min-width:0;overflow-wrap:anywhere;white-space:normal;text-align:left}
+.u60-capture [hidden]{display:none!important}
+.u60-capture .cap-body{display:grid;gap:6px;margin:6px 0 10px;grid-template-columns:minmax(0,1fr)}
+.u60-capture .cap-grid{display:grid;gap:4px 12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,205px),1fr))}
+.u60-capture .cap-meta{display:flex;flex-wrap:wrap;gap:4px 14px;align-items:center;font-size:12px;opacity:.86}
+.u60-capture .cap-sources{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.u60-capture .cap-pill{padding:2px 8px;border-radius:999px;background:#8195af1a;font-size:11.5px;line-height:1.5}
+.u60-capture .cap-pill.cap-alert{border:1px solid #e8933266;border-left:3px solid #e89332;background:#e8933218;padding:1px 8px}
+.u60-capture progress{display:block;width:100%;height:6px;margin:3px 0 0;accent-color:#159b87;border:none;border-radius:6px;background:#8195af36;overflow:hidden}
+.u60-capture progress::-webkit-progress-bar{background:transparent}.u60-capture progress::-webkit-progress-value{background:#159b87}
+.u60-capture .cap-alert{border-left:3px solid #e89332;padding:3px 8px;border-radius:4px;background:#e8933215}
+`;
+    }
+    root.classList.add('u60-capture');
+    const box = add(root,'div','cap-body'), grid = add(box,'div','cap-grid');
+    const meta = add(box,'div','cap-meta');
+    ui = root.__capture = {box,grid,meta,meters:{},time:add(meta,'strong',''),counts:add(meta,'span',''),sources:add(meta,'div','cap-sources')};
+    for (const k of ['records','bytes']) {
+      const row = add(grid,'label','');
+      ui.meters[k] = {row,label:add(row,'span',''),bar:add(row,'progress','')};
+    }
+    for (const k of ['dci','zlog','aux']) ui[k] = add(ui.sources,'span','cap-pill');
+    ui.blocked = add(box,'div','cap-alert');
+  }
+  const n = x => Number.isFinite(x) ? x : '—';
+  const bytes = x => !Number.isFinite(x) ? '—' : x >= 1048576 ? (x/1048576).toFixed(2)+' MiB' : x >= 1024 ? (x/1024).toFixed(1)+' KiB' : x+' B';
+  const metrics = (obj, fields) => fields.filter(([k]) => obj[k] != null).map(([k,label]) => t(label)+' '+n(obj[k])).join(' · ');
+  const cap = captureCapacity(st);
+  ui.grid.hidden = !cap.records && !cap.bytes;
+  for (const [k,label,fmt] of [['records','记录容量',n],['bytes','文件容量',bytes]]) {
+    const m = cap[k], {row,bar,label:caption} = ui.meters[k];
+    row.hidden = !m;
+    if (!m) continue;
+    caption.textContent = `${t(label)} ${fmt(m.used)} / ${fmt(m.limit)} · ${m.percent}%`;
+    bar.max = m.limit; bar.value = m.used;
+    bar.title = m.used + ' / ' + m.limit;
+    row.className = m.percent >= 90 ? 'cap-alert' : '';
+  }
+  const time = [];
+  if (st.running) {
+    if (!ui.grid.hidden) time.push(t('容量预计剩余')+' '+(cap.eta == null ? t('暂无法估算') : cap.eta+' s'));
+    if (cap.timer != null) time.push(t('定时剩余')+' '+cap.timer+' s');
+    else if (st.duration_sec === 0) time.push(t('未设定时'));
+  }
+  ui.time.hidden = !time.length;
+  ui.time.textContent = time.join(' · ');
+  ui.counts.textContent = metrics(st,[['filtered','主动过滤'],['unmatched','未匹配'],['truncated','截断'],['app_dropped','应用丢弃'],['cross_duplicates','跨源重复']]);
+  ui.counts.hidden = !ui.counts.textContent;
+  const states = {off:'关闭',waiting:'等待',active:'正常',degraded:'降级'};
+  const reasons = {not_requested:'当前模式未请求',not_built:'未编译支持',init_failed:'初始化失败',no_records:'未收到记录',poll_errors:'轮询出错',
+    mask_rejected:'订阅被拒',mask_send_failed:'订阅发送失败',shutdown_timeout:'退出超时',queue_overflow:'队列溢出',starting:'等待首条',callback_busy:'回调忙'};
+  ui.sources.hidden = !st.sources;
+  for (const k of ['dci','zlog','aux']) {
+    const src = st.sources?.[k], el = ui[k];
+    el.hidden = !src;
+    if (!src) continue;
+    el.className = 'cap-pill' + (src.state === 'degraded' ? ' cap-alert' : '');
+    el.textContent = [k.toUpperCase()+' '+t(states[src.state] || '未知'),n(src.records),src.reason && t(reasons[src.reason] || src.reason)].filter(x=>x || x===0).join(' · ');
+  }
+  const blocked = retentionOf(st)?.first_system_blocked;
+  ui.blocked.hidden = !(Number.isFinite(blocked) && blocked > 0);
+  ui.blocked.textContent = ui.blocked.hidden ? '' : `${t('首份 MIB/SIB 保底未能保存')} ${blocked} ${t('条')}。${t('保底仅使用公共区，不占专用预留。')}`;
+  ui.meta.hidden = ui.time.hidden && ui.counts.hidden && ui.sources.hidden;
+  ui.box.hidden = [...ui.box.children].every(el => el.hidden);
+}
+
 function source(r) {
   if (r.diag_observed || r.opaque) return 'DIAG 观测头';
   if (r.source === 'diag_dci') return 'DCI';
@@ -24,7 +297,63 @@ function bearerLabel(b) {
   return `PDU ${b.psi} → QFI ${b.qfi} → DRB ${b.drb} → LCID ${b.lcid}（组 ${b.group_id}）`;
 }
 function cellLabel(c) {
-  return c ? `C${c.index} · ${c.plmn} · PCI ${c.pci} / ${c.arfcn}` : '';
+  if (!c) return '';
+  return [c.index != null ? 'C'+c.index : '', c.plmn, c.pci != null ? 'PCI '+c.pci : '', c.arfcn != null ? 'ARFCN '+c.arfcn : ''].filter(Boolean).join(' · ');
+}
+// Keep this in step with decoder grouping. Never assign a standalone NAS or
+// header to a cell simply because its RAT matches, or infer a PLMN from PCI.
+function cellOf(r) {
+  const rat = ['NR','LTE'].includes(r.rat) ? r.rat : 'unknown';
+  const unknown = {rat,index:null,plmn:null,pci:null,arfcn:null,source:'unknown'};
+  if (r.layer !== 'RRC' || r.diag_observed || r.opaque || rat === 'unknown') return unknown;
+  const ctx = r.radio_context;
+  const valid = c => c && Number.isInteger(c.pci) && c.pci >= 0 && c.pci <= (rat === 'NR' ? 1007 : 503) &&
+    Number.isInteger(c.arfcn) && c.arfcn > 0 && c.arfcn <= (rat === 'NR' ? 3279165 : 262143);
+  if (valid(ctx) && (!ctx.rat || ctx.rat === rat)) return {rat,index:num(ctx.index),plmn:ctx.plmn || null,pci:ctx.pci,arfcn:ctx.arfcn,source:ctx.source || 'context'};
+  if (valid(r)) return {...unknown,pci:r.pci,arfcn:r.arfcn,source:'rrc'};
+  return unknown;
+}
+const cellFields = ['plmn','pci','arfcn','index'];
+const cellValue = (c,k) => String(c[k] ?? 'unknown');
+const cellKey = c => c ? JSON.stringify(cellFields.map(k=>c[k])) : '';
+function matchesCell(r, filters = {}) {
+  const c = cellOf(r);
+  return cellFields.every(k => filters[k] == null || filters[k] === '' || filters[k] === 'all' || String(filters[k]) === cellValue(c,k));
+}
+function cellOptions(items, t = s => s) {
+  const choices = {plmn:new Map(),pci:new Map(),arfcn:new Map(),index:new Map()};
+  for (const r of items) {
+    const c = cellOf(r);
+    for (const k of cellFields) {
+      const v = cellValue(c,k);
+      if (choices[k].has(v)) continue;
+      const label = k === 'index' ? (v === 'unknown' ? t('无小区上下文') : cellLabel(c)) :
+        k.toUpperCase()+' '+(v === 'unknown' ? t('未知') : v);
+      choices[k].set(v,label);
+    }
+  }
+  for (const k of cellFields) choices[k] = [...choices[k]].sort(([a],[b])=>a.localeCompare(b,undefined,{numeric:true}));
+  return choices;
+}
+function qualityGroups(items, summary, captureId) {
+  const cid = captureId || items.find(r=>r.capture_id)?.capture_id;
+  if (Array.isArray(summary?.groups) && !summary.groups_omitted && (!cid || summary.capture_id === cid)) return {groups:summary.groups,windowOnly:false};
+  const groups = new Map();
+  for (const r of items) {
+    if (cid && r.capture_id && r.capture_id !== cid) continue;
+    const c = cellOf(r), key = c.rat+cellKey(c);
+    if (!groups.has(key)) groups.set(key,{...c,total:0,success:0,failed:0,pending:0,truncated:0,unknown:0});
+    const group = groups.get(key);
+    let state = r.decode_status;
+    if (!['success','failed','pending','truncated','unknown'].includes(state)) {
+      state = r.diag_observed || r.opaque ? 'unknown' : r.truncated || r.incomplete_segments ? 'truncated' :
+        r.nas_encrypted && !r.nas_decrypted && r.layer !== 'RRC' ? 'unknown' :
+        r.decoded === true ? 'success' : r.decoded === false ? 'failed' : 'pending';
+    }
+    group.total++;
+    group[state]++;
+  }
+  return {groups:[...groups.values()],windowOnly:true};
 }
 function evidence(r) {
   return [source(r), quality(r)[0], r.parent_seq ? '对应容器 #' + r.parent_seq : '', r.diag_ambiguous ? 'DIAG 关联有歧义' : '',
@@ -74,7 +403,7 @@ function procedures(events) {
     const name = normalize(e.name).replace(/^rrcresumerequest1$/, 'rrcresumerequest')
       .replace(/^authentictionfailure$/, 'authenticationfailure');
     if (e.layer === 'RRC' && ['rrcrelease','rrcconnectionrelease'].includes(name)) {
-      for (const [id, p] of active) if (p.rat === e.rat && (!e.cell || p.cell?.index === e.cell.index)) active.delete(id);
+      for (const [id, p] of active) if (p.rat === e.rat && (!e.cell || cellKey(p.cell) === cellKey(e.cell))) active.delete(id);
     }
     for (const d of definitions) {
       if (e.layer !== d.layer || (d.rat && e.rat !== d.rat)) continue;
@@ -93,10 +422,10 @@ function procedures(events) {
           (d.title !== 'PDU 会话建立' || e.pti !== 0);
         key = verifiable ? 'PSI ' + e.psi + ' / PTI ' + e.pti : '会话标识不足';
       }
-      const id = [e.rat,d.layer,d.title,key,e.cell?.index ?? ''].join(':');
+      const id = [e.rat,d.layer,d.title,key,cellKey(e.cell)].join(':');
       let p = active.get(id);
       // NR RRCReject can follow setup or resume; do not invent a request.
-      if (reject && d.reject === 'RRCReject' && !p && d.title === 'RRC 建链' && active.has('NR:RRC:RRC 恢复::'+(e.cell?.index ?? ''))) continue;
+      if (reject && d.reject === 'RRCReject' && !p && d.title === 'RRC 建链' && active.has('NR:RRC:RRC 恢复::'+cellKey(e.cell))) continue;
       if (!p || !verifiable || idx <= p.last || e.ms - p.start > (d.layer === 'RRC' ? 5000 : 15000) ||
           (d.kind === 'setup' && idx === 2 && !reject && p.tx != null && p.tx !== e.tx)) {
         p = {rat:e.rat,title:d.title,key,cell:e.cell,steps:[],missing:[],status:'partial',refs:[],
@@ -164,7 +493,7 @@ function buildFlow(items, status = {}) {
     if (merged.has(r.seq)) continue;
     if (r.decoded == null && !r.incomplete_segments && !r.truncated) pending++;
     const ms = origin != null && stamp(r) != null ? (stamp(r)-origin)/1000 : null;
-    const refs = [], hints = [];
+    const refs = [], hints = [], cell = cellOf(r);
     if (r.inferred_name) {
       hints.push((r.paired_plain_nas ? '时序关联，非解密：' : '流程推测：') + r.inferred_name);
       if (bySeq.has(r.inference_seq)) refs.push(r.inference_seq);
@@ -175,7 +504,7 @@ function buildFlow(items, status = {}) {
     if (r.truncated) hints.push('已保留 ' + r.length + ' / ' + (r.declared_payload_len ?? '?') + ' B');
     function event(v, layer, name, depth, src, links) {
       const [label,level] = quality(v);
-      const e = {seq:r.seq,ms,rat:r.rat,direction:r.direction,layer,depth,source:src,cell:r.radio_context,
+      const e = {seq:r.seq,ms,rat:r.rat,direction:r.direction,layer,depth,source:src,cell:cell.source === 'unknown' ? undefined : cell,
         name:name || layer,level,quality:label,refs:links,channel:depth ? '' : r.channel,
         hint:depth ? '' : hints.join(' · ')};
       if (depth) e.parentSeq = r.seq;
@@ -397,7 +726,7 @@ function renderFlow(root, model, openDetail) {
     for (const e of shown) {
       if (filter && !filter.has(e.seq) && !filter.has(e.parentSeq) && !(e.refs || []).some(id => filter.has(id))) continue;
       visible++;
-      const group = state.fold && e.group && !e.depth && !e.parentSeq ? [e.cell?.index,e.group,e.rat,e.layer,e.channel,e.direction,e.name,e.quality,e.source,e.radio?.measurement?.id,e.radio?.match?.report_seq].join('|') : '';
+      const group = state.fold && e.group && !e.depth && !e.parentSeq ? [cellKey(e.cell),e.group,e.rat,e.layer,e.channel,e.direction,e.name,e.quality,e.source,e.radio?.measurement?.id,e.radio?.match?.report_seq].join('|') : '';
       const item = { e, prev, group, foldKey: 'batch:' + e.seq, count: 1, end: e.ms };
       if (group && run && run.group === group) {
         run.count++; run.end = e.ms;
@@ -445,7 +774,7 @@ function renderFlow(root, model, openDetail) {
     const count = Math.max(1, Math.ceil(rows.length / pageSize));
     state.page = Math.min(state.page, count - 1);
     if (count > 1) nav(tools, 'page', count);
-    if (!rows.length) add(box, 'div', 'fp-empty', selected ? '当前窗口未找到关联消息，请取消筛选。' : model.pending ? '正在解码，稍后会显示时序。' : model.hiddenHeaders ? '只有 DIAG 日志头，无法还原信令正文。' : '暂无可绘制的信令，请先开始采集。');
+    if (!rows.length) add(box, 'div', 'fp-empty', selected || (model.filtered && !model.rawCount) ? '当前窗口未找到关联消息，请取消筛选。' : model.pending ? '正在解码，稍后会显示时序。' : model.hiddenHeaders ? '只有 DIAG 日志头，无法还原信令正文。' : '暂无可绘制的信令，请先开始采集。');
     const list = add(box, 'div', 'fp-list');
     if (rows.length) {
       const axis = add(list, 'div', 'fp-axis');
@@ -535,9 +864,8 @@ function renderFlow(root, model, openDetail) {
   draw();
 }
 
-// Switch views without issuing any per-record detail requests. The existing
-// raw list owns its own filters; the diagram uses the whole current window.
-function mount(root, raw, items, status, openDetail) {
+// Clients pass the same filtered window to both views, with original seq IDs.
+function mount(root, raw, items, status, openDetail, filterKey = '') {
   if (!root || !raw) return;
   let ui = root.__flowUI;
   if (!ui) {
@@ -566,16 +894,19 @@ function mount(root, raw, items, status, openDetail) {
     ui.plot.hidden = !show;
     if (!show) return;
     const cid = status.capture_id || items[0]?.capture_id;
-    if (ui.cid !== cid) { ui.cid = cid; delete ui.plot.__u60FlowState; ui.signature = null; }
+    if (ui.cid !== cid || ui.filterKey !== filterKey) {
+      ui.cid = cid; ui.filterKey = filterKey; delete ui.plot.__u60FlowState; ui.signature = null;
+    }
     const signature = JSON.stringify([cid,status.count,status.scheduler_effective,status.b821_pairs,items]);
     if (signature === ui.signature) return;
     const model = buildFlow(items, status);
+    model.filtered = !!filterKey;
     renderFlow(ui.plot,model,seq => openDetail(seq,cid));
     ui.signature = signature;
   };
   ui.update();
 }
-const api = {buildFlow,source,quality,evidence,mount,renderFlow,timeline};
+const api = {buildFlow,source,quality,evidence,mount,renderFlow,timeline,captureCapacity,strategyHint,renderCapture,renderMetrics,cellOf,cellLabel,cellOptions,matchesCell,qualityGroups};
 if (typeof module !== 'undefined' && module.exports) module.exports = api;
 else global.U60SignalFlow = api;
 })(typeof window === 'undefined' ? globalThis : window);

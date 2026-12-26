@@ -1046,25 +1046,27 @@ html.kb-open .main-scroll {
   border-color: rgba(245, 158, 11, 0.36);
 }
 
-.sig-prog-track {
-  height: 4px;
-  border-radius: 99px;
-  background: rgba(148, 163, 184, 0.18);
-  overflow: hidden;
-  margin: 9px 0 11px;
+.sig-cell-filters, .sig-strategy {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  align-items: center;
+  margin: 9px 0 5px;
 }
 
-.sig-prog-bar {
-  height: 100%;
-  width: 0;
-  border-radius: 99px;
-  background: linear-gradient(90deg, #6366f1, #38bdf8, #10b981);
-  transition: width 0.3s linear;
+.sig-strategy { grid-template-columns: auto minmax(0, 1fr); }
+#sig-strategy-hint { font-size: 12px; margin-bottom: 10px; }
+#sig-cell-reset { padding: 6px 10px; font-size: 13px; }
+.sig-strategy select, .sig-cell-filters select {
+  width: 100%;
+  min-width: 0;
+  font-size: 13px;
+  padding: 8px;
+  text-overflow: ellipsis;
 }
 
-.sig-prog-track.continuous .sig-prog-bar {
-  width: 38%;
-  animation: u60MobSweep 2s ease-in-out infinite;
+@media (max-width: 380px) {
+  .sig-cell-filters { grid-template-columns: minmax(0, 1fr); }
 }
 
 .sig-item {
@@ -1199,9 +1201,4 @@ html.kb-open .main-scroll {
 @keyframes u60MobPulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.42; }
-}
-
-@keyframes u60MobSweep {
-  0% { transform: translateX(-110%); }
-  100% { transform: translateX(300%); }
 }
