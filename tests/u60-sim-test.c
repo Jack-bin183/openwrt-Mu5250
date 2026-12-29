@@ -26,7 +26,7 @@ static unsigned char cards[] = {
 };
 static unsigned char reply[128];
 static size_t reply_len;
-static int changes[8], count, reject_activation;
+static int changes[8], count, reject_activation, dds_switches;
 static uint32_t mock_dds, reply_node = 3, reply_port = 42;
 
 static int mock_socket(int domain, int type, int protocol)
@@ -79,7 +79,7 @@ static ssize_t mock_sendto(int fd, const void *data, size_t len, int flags, cons
         assert(p[7]==0x01 && le16(p+8)==4);       /* TLV 1: 4-byte subscription */
         uint32_t sub=le16(p+10) | ((uint32_t)le16(p+12)<<16);
         assert(sub==1 || sub==2);
-        if (le16(p+3) == SWITCH_DDS) mock_dds=sub;
+        if (le16(p+3) == SWITCH_DDS) { mock_dds=sub; dds_switches++; }
     } else if (le16(p+3) == GET_CURRENT_DDS) {
         assert(len == 7);
         reply[14]=0x10; put16(reply+15,4);
@@ -143,6 +143,12 @@ int main(void)
     put16(cards, UNASSIGNED);
     assert(!request(&m, GET_CARD_STATUS, NULL, 0, &s));
     assert(!s.unexpected && !strcmp(state(&s), "internal") && !strcmp(current_card(&s), "internal"));
+
+    /* Issue #61/#62: physical hot-unplug or cold-boot pre-dial sync-dds updates stale DDS=1 -> 2,
+     * and skips redundant SWITCH_DDS writes when GET_CURRENT_DDS already matches target. */
+    mock_dds = 1; dds_switches = 0;
+    assert(!switch_dds(INTERNAL) && mock_dds == 2 && dds_switches == 1);
+    assert(!switch_dds(INTERNAL) && mock_dds == 2 && dds_switches == 1);
 
     /* Cross-slot GW mapping on a present card must still flag unexpected -> "unknown". */
     cards[9] = 1;

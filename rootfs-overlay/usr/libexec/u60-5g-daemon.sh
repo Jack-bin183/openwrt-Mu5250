@@ -351,6 +351,11 @@ if [ -x /usr/sbin/u60-sim ]; then
 				;;
 		esac
 	done
+	if [ "$SUB" = "2" ]; then
+		/usr/sbin/u60-sim sync-dds internal >/dev/null 2>&1 || log "Warning: DSD DDS sync to internal (sub=2) did not confirm"
+	elif [ "$SUB" = "1" ]; then
+		/usr/sbin/u60-sim sync-dds external >/dev/null 2>&1 || log "Warning: DSD DDS sync to external (sub=1) did not confirm"
+	fi
 fi
 PROFILE=1
 [ "$SUB" = "2" ] && PROFILE=0

@@ -242,6 +242,10 @@ static int switch_dds(enum slot target)
         perror("u60-sim: QRTR DSD lookup on node 3");
         goto out;
     }
+    if (!request_result(&dsd, GET_CURRENT_DDS, NULL, 0, NULL, &got) && got == want) {
+        rc = 0;
+        goto out;
+    }
     if (request_result(&dsd, BIND_SUBSCRIPTION, bind_payload, sizeof(bind_payload), NULL, NULL))
         fprintf(stderr, "u60-sim: DSD bind subscription %u failed (continuing)\n", want);
     if (request_result(&dsd, SWITCH_DDS, payload, sizeof(payload), NULL, NULL)) goto out;
@@ -380,21 +384,39 @@ restore:
 
 int main(int argc, char **argv)
 {
-    bool current = (argc == 2 && !strcmp(argv[1], "current"));
-    bool info    = (argc == 2 && !strcmp(argv[1], "info"));
-    bool query   = current || info || (argc == 2 && !strcmp(argv[1], "status"));
-    if (!query && !(argc == 3 && !strcmp(argv[1], "set") &&
-                    (!strcmp(argv[2], "internal") || !strcmp(argv[2], "external")))) {
-        fprintf(stderr, "usage: u60-sim status | current | info | set internal | set external\n");
+    bool current  = (argc == 2 && !strcmp(argv[1], "current"));
+    bool info     = (argc == 2 && !strcmp(argv[1], "info"));
+    bool query    = current || info || (argc == 2 && !strcmp(argv[1], "status"));
+    bool sync_dds = (argc == 3 && !strcmp(argv[1], "sync-dds") &&
+                     (!strcmp(argv[2], "internal") || !strcmp(argv[2], "external")));
+    if (!query && !sync_dds &&
+        !(argc == 3 && !strcmp(argv[1], "set") &&
+          (!strcmp(argv[2], "internal") || !strcmp(argv[2], "external")))) {
+        fprintf(stderr, "usage: u60-sim status | current | info | set <internal|external> | sync-dds <internal|external>\n");
         return 2;
     }
 
     int lock = open("/var/lock/u60-sim.lock", O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (lock < 0 || flock(lock, LOCK_NB | (query ? LOCK_SH : LOCK_EX)) < 0) {
+    int locked = -1;
+    if (lock >= 0) {
+        for (int tries = 0; tries < 20; ++tries) {
+            locked = flock(lock, LOCK_NB | (query ? LOCK_SH : LOCK_EX));
+            if (locked == 0 || (errno != EWOULDBLOCK && errno != EAGAIN)) break;
+            usleep(50000);
+        }
+    }
+    if (lock < 0 || locked < 0) {
         perror("u60-sim: lock");
         if (current) puts("unknown");
         else if (info) puts("{\"ok\":false,\"session\":\"unknown\",\"current\":\"unknown\"}");
+        if (lock >= 0) close(lock);
         return 1;
+    }
+
+    if (sync_dds) {
+        int dds_rc = switch_dds(!strcmp(argv[2], "internal") ? INTERNAL : EXTERNAL) ? 1 : 0;
+        close(lock);
+        return dds_rc;
     }
 
     struct modem m = { .fd = -1 };
