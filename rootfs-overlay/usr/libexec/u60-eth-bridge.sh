@@ -102,6 +102,9 @@ backup_state_once() {
 		_gfm="$(tr -d ' \t\r\n' < "$SYS_NET/$BR_DEV/bridge/group_fwd_mask" 2>/dev/null || echo 0)"
 	fi
 	[ -n "$_gfm" ] || _gfm="0"
+	_nf_ip="";  [ -r "$PROC_BRIDGE_NF/bridge-nf-call-iptables" ]  && _nf_ip="$(tr -d ' \t\r\n' < "$PROC_BRIDGE_NF/bridge-nf-call-iptables" 2>/dev/null || :)"
+	_nf_ip6=""; [ -r "$PROC_BRIDGE_NF/bridge-nf-call-ip6tables" ] && _nf_ip6="$(tr -d ' \t\r\n' < "$PROC_BRIDGE_NF/bridge-nf-call-ip6tables" 2>/dev/null || :)"
+	_nf_arp=""; [ -r "$PROC_BRIDGE_NF/bridge-nf-call-arptables" ] && _nf_arp="$(tr -d ' \t\r\n' < "$PROC_BRIDGE_NF/bridge-nf-call-arptables" 2>/dev/null || :)"
 
 	_tmp="${BACKUP_FILE}.tmp.$$"
 	{
@@ -110,6 +113,9 @@ backup_state_once() {
 		printf 'ORIG_DHCP_V6=%s\n' "$_v6"
 		printf 'ORIG_DHCP_RA=%s\n' "$_ra"
 		printf 'ORIG_GROUP_FWD_MASK=%s\n' "$_gfm"
+		printf 'ORIG_BR_NF_IPTABLES=%s\n' "$_nf_ip"
+		printf 'ORIG_BR_NF_IP6TABLES=%s\n' "$_nf_ip6"
+		printf 'ORIG_BR_NF_ARPTABLES=%s\n' "$_nf_arp"
 	} > "$_tmp" && mv -f "$_tmp" "$BACKUP_FILE"
 }
 
@@ -198,12 +204,18 @@ do_leave() {
 		ORIG_DHCP_V6="server"
 		ORIG_DHCP_RA="server"
 		ORIG_GROUP_FWD_MASK="0"
+		ORIG_BR_NF_IPTABLES=""
+		ORIG_BR_NF_IP6TABLES=""
+		ORIG_BR_NF_ARPTABLES=""
 		# shellcheck disable=SC1090
 		. "$BACKUP_FILE"
 
 		if [ -d "$SYS_NET/$BR_DEV" ]; then
 			set_bridge_group_fwd_mask "${ORIG_GROUP_FWD_MASK:-0}"
 		fi
+		[ -n "${ORIG_BR_NF_IPTABLES:-}" ]  && [ -w "$PROC_BRIDGE_NF/bridge-nf-call-iptables" ]  && printf '%s\n' "$ORIG_BR_NF_IPTABLES"  > "$PROC_BRIDGE_NF/bridge-nf-call-iptables" 2>/dev/null || :
+		[ -n "${ORIG_BR_NF_IP6TABLES:-}" ] && [ -w "$PROC_BRIDGE_NF/bridge-nf-call-ip6tables" ] && printf '%s\n' "$ORIG_BR_NF_IP6TABLES" > "$PROC_BRIDGE_NF/bridge-nf-call-ip6tables" 2>/dev/null || :
+		[ -n "${ORIG_BR_NF_ARPTABLES:-}" ] && [ -w "$PROC_BRIDGE_NF/bridge-nf-call-arptables" ] && printf '%s\n' "$ORIG_BR_NF_ARPTABLES" > "$PROC_BRIDGE_NF/bridge-nf-call-arptables" 2>/dev/null || :
 
 		if [ -n "${ORIG_DHCP_IGNORE:-}" ]; then
 			uci -q set "dhcp.lan.ignore=$ORIG_DHCP_IGNORE" 2>/dev/null || :

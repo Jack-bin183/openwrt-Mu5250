@@ -232,6 +232,8 @@ exit 0
         self.assertEqual(db_after.get("dhcp.lan.dhcpv6"), "server")
         self.assertEqual(db_after.get("dhcp.lan.ra"), "server")
         self.assertEqual((self.sys_net / "br-lan/bridge/group_fwd_mask").read_text().strip(), "0")
+        for nf in ("bridge-nf-call-iptables", "bridge-nf-call-ip6tables", "bridge-nf-call-arptables"):
+            self.assertEqual((self.proc_br / nf).read_text().strip(), "1")
         self.assertFalse((self.state_dir / "eth-bridge-backup.env").exists())
         self.assertFalse((self.run_dir / "u60-eth-bridge.active").exists())
         self.assertFalse((self.run_dir / "u60-eth-bridge.oc-paused").exists())
